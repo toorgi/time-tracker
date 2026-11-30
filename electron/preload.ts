@@ -17,3 +17,13 @@ contextBridge.exposeInMainWorld('ipcRenderer', {
     return ipcRenderer.removeAllListeners(channel)
   },
 })
+
+contextBridge.exposeInMainWorld('timeTrackerAPI', {
+  getLicenseState: () => ipcRenderer.invoke('license:get-state'),
+  syncLicense: (payload: Record<string, unknown>) => ipcRenderer.invoke('license:sync', payload),
+  activateLicense: (payload: Record<string, unknown>) => ipcRenderer.invoke('license:activate-key', payload),
+  clearLicenseVault: () => ipcRenderer.invoke('license:clear-vault'),
+  createSupportTicket: (payload: Record<string, unknown>) => ipcRenderer.invoke('support:create-ticket', payload),
+  getSupportTickets: (payload: Record<string, unknown>) => ipcRenderer.invoke('support:get-tickets', payload),
+  markTicketsRead: (payload: Record<string, unknown>) => ipcRenderer.invoke('support:mark-read', payload),
+})

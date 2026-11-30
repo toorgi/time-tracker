@@ -3,7 +3,7 @@
   "description": "מערכת ניהול שעות",
   "name": "time-tracker",
   "private": true,
-  "version": "1.0.6",
+  "version": "1.0.7",
   "type": "module",
   "main": "dist-electron/main.js",
   "scripts": {
@@ -50,6 +50,7 @@
       "icon": "public/icon.ico"
     },
     "nsis": {
+      "artifactName": "TimeTracker-Setup-${version}.${ext}",
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,

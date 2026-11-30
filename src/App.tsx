@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, Fragment, useRef, useCallback, ChangeEvent } from 'react';
+import { useState, useEffect, useMemo, Fragment, useRef, useCallback, ChangeEvent, FormEvent } from 'react';
 
 // --- הגדרות טיפוסים (TypeScript Interfaces) ---
 interface Project {
@@ -73,16 +73,116 @@ interface AdminMessage {
   created_at: string;
 }
 
+interface EvaluatedLicenseState {
+  machineHash: string;
+  isVip: boolean;
+  plan: string;
+  ownerName: string;
+  mode: 'none' | 'online' | 'offline_permanent';
+  expiresAt: string | null;
+  offlineUntil: string | null;
+  offlineDaysLeft: number | null;
+  offlineStatus: 'online' | 'subtle' | 'urgent' | 'expired' | 'permanent_offline' | 'clock_tampered';
+  lastServerSyncAt: number | null;
+  hasStoredToken: boolean;
+  lockReason: string | null;
+}
+
+interface SupportTicket {
+  id: string;
+  category: 'vip_request' | 'bug' | 'question' | 'suggestion';
+  message: string;
+  admin_reply: string | null;
+  replied_at: string | null;
+  user_read_reply: boolean;
+  status: 'open' | 'in_progress' | 'resolved';
+  created_at: string;
+}
+
+interface SyncLicenseResponse {
+  ok: boolean;
+  state?: EvaluatedLicenseState;
+  serverLockReason?: string | null;
+  unreadReplies?: number;
+  blockedByFilter?: boolean;
+  networkError?: boolean;
+  error?: string;
+}
+
+interface ActivateLicenseResponse {
+  ok: boolean;
+  offlineActivated?: boolean;
+  blockedByFilter?: boolean;
+  error?: string;
+  state?: EvaluatedLicenseState;
+}
+
+interface EdgeCallResponse<T = Record<string, unknown>> {
+  ok: boolean;
+  data?: T;
+  blockedByFilter?: boolean;
+  networkError?: boolean;
+  error?: string;
+}
+
 interface IpcRendererLike {
   on: (channel: string, func: (e: unknown, data: unknown) => void) => void;
-  send: (channel: string) => void;
+  send: (channel: string, ...args: unknown[]) => void;
   removeAllListeners: (channel: string) => void;
+}
+
+interface TimeTrackerApi {
+  getLicenseState: () => Promise<EvaluatedLicenseState>;
+  syncLicense: (payload: Record<string, unknown>) => Promise<SyncLicenseResponse>;
+  activateLicense: (payload: Record<string, unknown>) => Promise<ActivateLicenseResponse>;
+  clearLicenseVault: () => Promise<EvaluatedLicenseState>;
+  createSupportTicket: (
+    payload: Record<string, unknown>
+  ) => Promise<EdgeCallResponse<{ ok?: boolean; ticket?: SupportTicket }>>;
+  getSupportTickets: (
+    payload: Record<string, unknown>
+  ) => Promise<EdgeCallResponse<{ ok?: boolean; tickets?: SupportTicket[] }>>;
+  markTicketsRead: (
+    payload: Record<string, unknown>
+  ) => Promise<EdgeCallResponse<{ ok?: boolean }>>;
 }
 
 const SUPABASE_URL = 'https://lmgpqavzkvlnixgiokzy.supabase.co';
 const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImxtZ3BxYXZ6a3Zsbml4Z2lva3p5Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTUzNzI2MzgsImV4cCI6MjExMDk0ODYzOH0.TxGaatk7tYUyar0l5ODoyIAUHCxrGz4r_2sLuNxJ-m4';
-const APP_CLIENT_VERSION = '1.0.6';
+const APP_CLIENT_VERSION = '1.0.7';
 const LANDING_PAGE_URL = 'https://playful-wisp-0af7ed.netlify.app/';
+const SUPPORT_EMAIL = 'ymt92661@gmail.com';
+
+const EMAIL_STRICT_REGEX =
+  /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+
+const DEFAULT_LICENSE_STATE: EvaluatedLicenseState = {
+  machineHash: '',
+  isVip: false,
+  plan: 'free',
+  ownerName: '',
+  mode: 'none',
+  expiresAt: null,
+  offlineUntil: null,
+  offlineDaysLeft: null,
+  offlineStatus: 'online',
+  lastServerSyncAt: null,
+  hasStoredToken: false,
+  lockReason: null,
+};
+
+const TICKET_CATEGORY_LABELS: Record<SupportTicket['category'], string> = {
+  vip_request: '👑 בקשת שדרוג / הארכת VIP',
+  bug: '🐞 דיווח על תקלה',
+  question: '❓ שאלה / העברת מחשב',
+  suggestion: '💡 הצעת שיפור',
+};
+
+const TICKET_STATUS_LABELS: Record<SupportTicket['status'], string> = {
+  open: 'פתוחה',
+  in_progress: 'בטיפול',
+  resolved: 'טופלה ✔️',
+};
 
 function getOrCreateAppUserId(): string {
   const storageKey = 'tt_app_user_id';
@@ -98,44 +198,64 @@ function getOrCreateAppUserId(): string {
   return newId;
 }
 
+function normalizeEmailInput(raw: string): string {
+  return (raw || '').trim().toLowerCase();
+}
+
+function isValidEmailStrict(raw: string): boolean {
+  const email = normalizeEmailInput(raw);
+  if (!email || email.length > 254) return false;
+  if (/\s/.test(email) || email.includes('..')) return false;
+  const parts = email.split('@');
+  if (parts.length !== 2) return false;
+  const [localPart, domainPart] = parts;
+  if (!localPart || !domainPart) return false;
+  if (localPart.startsWith('.') || localPart.endsWith('.')) return false;
+  if (domainPart.startsWith('.') || domainPart.endsWith('.')) return false;
+  const labels = domainPart.split('.');
+  if (labels.length < 2) return false;
+  const tld = labels[labels.length - 1];
+  if (!tld || tld.length < 2 || !/^[a-z]{2,}$/i.test(tld)) return false;
+  return EMAIL_STRICT_REGEX.test(email);
+}
+
+// חילוץ אוטומטי משם תצוגה ישן מ-1.0.6 אם כלל מייל בסוגריים (כולל תיקון @.gmail)
+function extractLegacyProfileMigration(rawDisplayName: string): { cleanName: string; extractedEmail: string } {
+  const trimmed = (rawDisplayName || '').trim();
+  if (!trimmed) return { cleanName: '', extractedEmail: '' };
+
+  const parenMatch = trimmed.match(/^(.*?)\s*\(([^()]+@[^()]+)\)\s*$/);
+  if (parenMatch) {
+    return {
+      cleanName: parenMatch[1].trim(),
+      extractedEmail: normalizeEmailInput(parenMatch[2]).replace(/@\./g, '@'),
+    };
+  }
+
+  const inlineMatch = trimmed.match(/[a-z0-9._%+-]+@\.?[a-z0-9.-]+\.[a-z]{2,}/i);
+  if (inlineMatch) {
+    return {
+      cleanName: trimmed.replace(inlineMatch[0], '').replace(/[()]/g, '').trim(),
+      extractedEmail: normalizeEmailInput(inlineMatch[0]).replace(/@\./g, '@'),
+    };
+  }
+
+  return { cleanName: trimmed, extractedEmail: '' };
+}
+
 const isMobileDevice = () => {
   return /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini/i.test(navigator.userAgent);
 };
 
-// פונקציית חתימה מתמטית ליצירת ואימות קודי רישיון VIP / קודי מאסטר
-function generateLicenseKeyForClient(clientIdentifier: string): string {
-  const clean = clientIdentifier.trim().toLowerCase();
-  if (!clean) return '';
-  let hash1 = 5381;
-  let hash2 = 52711;
-  for (let i = 0; i < clean.length; i++) {
-    const char = clean.charCodeAt(i);
-    hash1 = (hash1 * 33) ^ char;
-    hash2 = (hash2 * 31) ^ (char + i * 7);
-  }
-  const part1 = Math.abs(hash1 >>> 0).toString(16).toUpperCase().padStart(4, '0').slice(0, 4);
-  const part2 = Math.abs(hash2 >>> 0).toString(16).toUpperCase().padStart(4, '0').slice(0, 4);
-  return `TTVIP-${part1}-${part2}`;
-}
-
-function verifyOfflineLicenseKey(inputKey: string, clientIdentifier: string): boolean {
-  const normalizedKey = inputKey.trim().toUpperCase();
-  const masterKeys = ['VIP-2026-PRO', 'TIMETRACKER-VIP', 'VIP-MASTER-770'];
-  if (masterKeys.includes(normalizedKey) || normalizedKey.startsWith('MASTER-')) return true;
-
-  if (clientIdentifier.trim()) {
-    const expected = generateLicenseKeyForClient(clientIdentifier);
-    if (normalizedKey === expected) return true;
-  }
-
-  // תמיכה בקודים אוטומטיים מ-Make.com / Stripe ובקודי TTVIP
-  if (/^TTVIP-[A-Z0-9]{4,16}(-[A-Z0-9]{4,16})?$/.test(normalizedKey)) {
-    return true;
-  }
-  return false;
-}
-
 export default function App() {
+  // מונע כתיבה חוזרת ל-localStorage בזמן איפוס מלא
+  const isResettingRef = useRef<boolean>(false);
+
+  // גישה ל-IPC ולכספת הרישוי של Electron
+  const ttApi: TimeTrackerApi | undefined = (
+    window as unknown as { timeTrackerAPI?: TimeTrackerApi }
+  ).timeTrackerAPI;
+
   // --- מצב בהירות אוטומטי (יום / לילה) ---
   const [themeMode, setThemeMode] = useState<'auto' | 'light' | 'dark'>(() => {
     const saved = localStorage.getItem('tt_theme_mode');
@@ -148,6 +268,7 @@ export default function App() {
   });
 
   useEffect(() => {
+    if (isResettingRef.current) return;
     localStorage.setItem('tt_theme_mode', themeMode);
   }, [themeMode]);
 
@@ -211,6 +332,7 @@ export default function App() {
   }, [appendLog]);
 
   useEffect(() => {
+    if (isResettingRef.current) return;
     localStorage.setItem('aiApiKey', aiApiKey);
   }, [aiApiKey]);
 
@@ -268,30 +390,79 @@ export default function App() {
     }
   };
 
-  // --- מערכת רישיונות VIP (Stripe + Make.com + Offline Master Keys) ---
-  const [isVip, setIsVip] = useState<boolean>(() => localStorage.getItem('isVipUser') === 'true');
-  const [savedLicenseKey, setSavedLicenseKey] = useState<string>(() => localStorage.getItem('ls_license_key') || '');
-  const [lastValidated, setLastValidated] = useState<number>(() => Number(localStorage.getItem('ls_last_validated')) || 0);
-  const [vipOwnerName, setVipOwnerName] = useState<string>(() => localStorage.getItem('vipOwnerName') || '');
+  // --- מערכת רישוי מוגנת v1.0.7 (MachineGuid + Ed25519 + 14 ימי אופליין) ---
+  const [licenseState, setLicenseState] = useState<EvaluatedLicenseState>(DEFAULT_LICENSE_STATE);
   const [licenseInput, setLicenseInput] = useState('');
-  const [licenseClientInput, setLicenseClientInput] = useState('');
   const [isActivating, setIsActivating] = useState(false);
-  const [showKeygenModal, setShowKeygenModal] = useState(false);
-  const [keygenClientName, setKeygenClientName] = useState('');
+  const [filterBlockedNotice, setFilterBlockedNotice] = useState('');
+
+  const isVip = licenseState.isVip;
+
+  // --- זהות משתמש ופרופיל נפרד (שם חובה, מייל חובה, טלפון אופציונלי) ---
+  const [appUserId, setAppUserId] = useState<string>(() => getOrCreateAppUserId());
+  const [userDisplayName, setUserDisplayName] = useState<string>(() => (localStorage.getItem('tt_user_display_name') || '').trim());
+  const [userEmail, setUserEmail] = useState<string>(() => normalizeEmailInput(localStorage.getItem('tt_user_email') || ''));
+  const [userPhone, setUserPhone] = useState<string>(() => (localStorage.getItem('tt_user_phone') || '').trim());
+
+  const [totalLaunchesCount] = useState<number>(() => {
+    const prev = Number(localStorage.getItem('tt_total_launches') || '0');
+    const next = (isNaN(prev) ? 0 : prev) + 1;
+    localStorage.setItem('tt_total_launches', String(next));
+    return next;
+  });
+
+  // טופס השלמת פרטים (Onboarding / שדרוג חלק מ-1.0.6)
+  const legacyMigration = useMemo(() => {
+    if (userEmail && isValidEmailStrict(userEmail)) {
+      return { cleanName: userDisplayName, extractedEmail: userEmail };
+    }
+    const rawOld = localStorage.getItem('tt_user_display_name') || localStorage.getItem('vipOwnerName') || '';
+    return extractLegacyProfileMigration(rawOld);
+  }, [userDisplayName, userEmail]);
+
+  const needsProfileCompletion = !userDisplayName.trim() || !isValidEmailStrict(userEmail);
+
+  const [showOnboardingWizard, setShowOnboardingWizard] = useState<boolean>(false);
+  const [onboardingName, setOnboardingName] = useState<string>(() => legacyMigration.cleanName);
+  const [onboardingEmail, setOnboardingEmail] = useState<string>(() => legacyMigration.extractedEmail);
+  const [onboardingPhone, setOnboardingPhone] = useState<string>(() => userPhone);
+  const [onboardingError, setOnboardingError] = useState<string>('');
+
+  // השהיה של 3 שניות בפתיחה כדי שהמשתמש יראה קודם את הממשק הנקי לפני הופעת אשף הפרטים
+  useEffect(() => {
+    if (!needsProfileCompletion) {
+      setShowOnboardingWizard(false);
+      return;
+    }
+    const timer = setTimeout(() => {
+      setShowOnboardingWizard(true);
+    }, 3000);
+    return () => clearTimeout(timer);
+  }, [needsProfileCompletion]);
+
+  // טיוטות עריכת פרופיל באזור האישי
+  const [profileNameDraft, setProfileNameDraft] = useState<string>(() => userDisplayName);
+  const [profileEmailDraft, setProfileEmailDraft] = useState<string>(() => userEmail);
+  const [profilePhoneDraft, setProfilePhoneDraft] = useState<string>(() => userPhone);
+  const [profileErrorMsg, setProfileErrorMsg] = useState<string>('');
 
   useEffect(() => {
-    localStorage.setItem('isVipUser', String(isVip));
-    localStorage.setItem('vipOwnerName', vipOwnerName);
-  }, [isVip, vipOwnerName]);
+    setProfileNameDraft(userDisplayName);
+    setProfileEmailDraft(userEmail);
+    setProfilePhoneDraft(userPhone);
+  }, [userDisplayName, userEmail, userPhone]);
 
-  // --- חיבור חי לשרת Supabase: מזהה משתמש, פתיחת VIP מרחוק והודעות מנהל ---
-  const [appUserId] = useState<string>(() => getOrCreateAppUserId());
-  const [userDisplayName, setUserDisplayName] = useState<string>(() => localStorage.getItem('tt_user_display_name') || '');
+  // --- חיבור לשרת, הודעות מנהל ופניות תמיכה דו-כיווניות ---
   const [isSyncingServer, setIsSyncingServer] = useState(false);
-  const [vipExpiresAt, setVipExpiresAt] = useState<string | null>(() => localStorage.getItem('tt_vip_expires_at') || null);
   const [lastServerSyncTime, setLastServerSyncTime] = useState<string>(() => localStorage.getItem('tt_last_server_sync') || '');
   const [allUserAdminMessages, setAllUserAdminMessages] = useState<AdminMessage[]>([]);
   const [adminMessagesQueue, setAdminMessagesQueue] = useState<AdminMessage[]>([]);
+  const [supportTickets, setSupportTickets] = useState<SupportTicket[]>([]);
+  const [unreadRepliesCount, setUnreadRepliesCount] = useState<number>(0);
+  const [ticketCategory, setTicketCategory] = useState<SupportTicket['category']>('vip_request');
+  const [ticketMessage, setTicketMessage] = useState<string>('');
+  const [isSendingTicket, setIsSendingTicket] = useState<boolean>(false);
+
   const [showPersonalAreaModal, setShowPersonalAreaModal] = useState(false);
   const [personalAreaTab, setPersonalAreaTab] = useState<'overview' | 'plan' | 'messages'>('overview');
   const [showAboutModal, setShowAboutModal] = useState(false);
@@ -308,7 +479,17 @@ export default function App() {
   });
   const dismissedMessageIdsRef = useRef<number[]>(dismissedMessageIds);
 
-  // העתקה אוטומטית ושקטה של מזהה ההתקנה ללוח ללא צורך בפעולה ידנית של המשתמש
+  // שמירת המשמרות לפני הגדרת syncWithServer כדי לשלוח מונה שימוש אנונימי
+  const [sessions, setSessions] = useState<Session[]>(() => {
+    try {
+      const saved = localStorage.getItem('workSessions');
+      const parsed = saved ? JSON.parse(saved) : [];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
+
   const autoCopyUserId = useCallback(async (showNotification = false) => {
     try {
       if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -323,14 +504,20 @@ export default function App() {
     }
   }, [appUserId, showToast]);
 
-  useEffect(() => {
-    localStorage.setItem('tt_user_display_name', userDisplayName);
-    if (userDisplayName.trim()) {
-      localStorage.removeItem('tt_name_cleared');
+  const copyMachineHash = useCallback(async () => {
+    if (!licenseState.machineHash) return;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(licenseState.machineHash);
+        showToast('קוד המחשב הועתק ללוח (להפקת רישיון אופליין) 📋', 'success');
+      }
+    } catch {
+      showToast('ניתן לסמן ולהעתיק את קוד המחשב ידנית', 'info');
     }
-  }, [userDisplayName]);
+  }, [licenseState.machineHash, showToast]);
 
   useEffect(() => {
+    if (isResettingRef.current) return;
     dismissedMessageIdsRef.current = dismissedMessageIds;
     localStorage.setItem('tt_dismissed_messages', JSON.stringify(dismissedMessageIds));
   }, [dismissedMessageIds]);
@@ -381,142 +568,199 @@ export default function App() {
     }
   }, []);
 
-  const syncWithServer = useCallback(async (isManual = false) => {
-    // הגנה: מניעת רישום משתמשי בדיקה בשרת בעת צפייה ב-Preview מקוון בדפדפן
-    const globalWin = window as unknown as { ipcRenderer?: IpcRendererLike };
-    const isDesktopOrLocal =
-      Boolean(globalWin.ipcRenderer) ||
-      window.location.protocol === 'file:' ||
-      window.location.hostname === 'localhost' ||
-      window.location.hostname === '127.0.0.1';
-
-    if (!isManual && !isDesktopOrLocal) {
-      return;
-    }
-
-    if (isManual) setIsSyncingServer(true);
+  const fetchSupportTickets = useCallback(async () => {
+    if (!ttApi?.getSupportTickets) return;
     try {
-      const headers = {
-        'apikey': SUPABASE_ANON_KEY,
-        'Authorization': `Bearer ${SUPABASE_ANON_KEY}`,
-        'Content-Type': 'application/json',
-      };
-
-      const isNameClearedLocally = localStorage.getItem('tt_name_cleared') === 'true';
-
-      // 1. סנכרון משתמש ובדיקת סטטוס VIP מול השרת
-      const rpcRes = await fetch(`${SUPABASE_URL}/rest/v1/rpc/sync_app_user`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          p_user_id: appUserId,
-          p_app_version: APP_CLIENT_VERSION,
-          p_display_name: userDisplayName.trim() || null,
-        }),
-      });
-
-      if (rpcRes.ok) {
-        const userData = await rpcRes.json();
-        const serverSaysVip = Boolean(userData?.is_vip);
-        const wasServerVip = localStorage.getItem('tt_server_vip') === 'true';
-        const serverExpiry = userData?.vip_expires_at ? String(userData.vip_expires_at) : null;
-        const formattedSyncNow = new Date().toLocaleTimeString('he-IL', { hour: '2-digit', minute: '2-digit' });
-
-        localStorage.setItem('tt_server_vip', String(serverSaysVip));
-        localStorage.setItem('tt_server_vip_last_check', String(Date.now()));
-        localStorage.setItem('tt_last_server_sync', formattedSyncNow);
-        setLastServerSyncTime(formattedSyncNow);
-        setVipExpiresAt(serverExpiry);
-        if (serverExpiry) {
-          localStorage.setItem('tt_vip_expires_at', serverExpiry);
-        } else {
-          localStorage.removeItem('tt_vip_expires_at');
-        }
-
-        // מניעת "בומרנג שם": לא משחזרים שם מהשרת אם המשתמש ביצע איפוס מלא מקומי
-        if (!isNameClearedLocally && userData?.display_name && !userDisplayName) {
-          setUserDisplayName(userData.display_name);
-        }
-
-        if (serverSaysVip) {
-          setIsVip((prev) => {
-            if (!prev) {
-              playNotificationSound('start');
-              appendLog('מסלול VIP נפתח עבורך מרחוק על ידי מנהל המערכת!', 'info');
-              showToast('👑 מסלול VIP הופעל עבורך! כל הפיצ׳רים פתוחים.', 'success');
-            }
-            return true;
-          });
-          if (!isNameClearedLocally && userData?.display_name && !vipOwnerName) {
-            setVipOwnerName(userData.display_name);
-          }
-        } else if (wasServerVip && !savedLicenseKey) {
-          setIsVip(false);
-          localStorage.setItem('isVipUser', 'false');
-          appendLog('גישת ה-VIP מרחוק הסתיימה. המערכת חזרה לגרסה החינמית.', 'warning');
-          showToast('גישת ה-VIP הסתיימה. המערכת חזרה לגרסה החינמית.', 'info');
-        } else if (isManual && !serverSaysVip) {
-          showToast('הסנכרון הושלם — כרגע החשבון מוגדר בגרסה החינמית.', 'info');
-        }
-      }
-
-      // 2. משיכת הודעות מנהל פעילות (לכל המשתמשים או למזהה הספציפי הזה)
-      const msgRes = await fetch(
-        `${SUPABASE_URL}/rest/v1/admin_messages?select=*&is_active=eq.true&order=created_at.desc`,
-        { method: 'GET', headers }
-      );
-
-      if (msgRes.ok) {
-        const messages: AdminMessage[] = await msgRes.json();
-        if (Array.isArray(messages)) {
-          const forMeMessages = messages.filter((m) => {
-            const target = (m.target_user_id || '').trim().toUpperCase();
-            return !target || target === appUserId.toUpperCase();
-          });
-          setAllUserAdminMessages(forMeMessages);
-          const dismissedSet = new Set(dismissedMessageIdsRef.current.map(Number));
-          const relevant = forMeMessages.filter((m) => !dismissedSet.has(Number(m.id)));
-          setAdminMessagesQueue(relevant);
-        }
+      const res = await ttApi.getSupportTickets({ userId: appUserId });
+      const list = res?.data?.tickets;
+      if (res?.ok && Array.isArray(list)) {
+        setSupportTickets(list);
+        const unread = list.filter((t) => Boolean(t.admin_reply) && !t.user_read_reply).length;
+        setUnreadRepliesCount(unread);
       }
     } catch {
-      // בדיקת תקופת חסד של 14 ימים במצב אופליין עבור VIP מהשרת
-      const wasServerVip = localStorage.getItem('tt_server_vip') === 'true';
-      const lastServerCheck = Number(localStorage.getItem('tt_server_vip_last_check')) || 0;
-      const gracePeriod = 14 * 24 * 60 * 60 * 1000;
-      if (wasServerVip && !savedLicenseKey && lastServerCheck > 0 && Date.now() - lastServerCheck > gracePeriod) {
-        setIsVip(false);
-        localStorage.setItem('tt_server_vip', 'false');
-        localStorage.setItem('isVipUser', 'false');
-      }
-      if (isManual) {
-        showToast('לא ניתן להתחבר לשרת כרגע. בדוק חיבור לאינטרנט.', 'warning');
-      }
-    } finally {
-      if (isManual) setIsSyncingServer(false);
+      // עבודה תקינה גם באופליין
     }
-  }, [appUserId, userDisplayName, vipOwnerName, savedLicenseKey, appendLog, showToast, playNotificationSound]);
+  }, [ttApi, appUserId]);
 
+  const syncWithServer = useCallback(
+    async (
+      isManual = false,
+      overrideProfile?: { displayName?: string; email?: string; phone?: string }
+    ) => {
+      const globalWin = window as unknown as { ipcRenderer?: IpcRendererLike };
+      const isDesktopOrLocal =
+        Boolean(globalWin.ipcRenderer) ||
+        window.location.protocol === 'file:' ||
+        window.location.hostname === 'localhost' ||
+        window.location.hostname === '127.0.0.1';
+
+      if (!isManual && !isDesktopOrLocal) {
+        return;
+      }
+
+      if (isManual) setIsSyncingServer(true);
+
+      const nameToSync = (overrideProfile?.displayName ?? userDisplayName).trim();
+      const emailToSync = normalizeEmailInput(overrideProfile?.email ?? userEmail);
+      const phoneToSync = (overrideProfile?.phone ?? userPhone).trim();
+
+      try {
+        // 1. סנכרון רישוי ומונים מאובטח דרך Edge Function (Electron net.fetch — תומך בנטפרי/אתרוג)
+        if (ttApi?.syncLicense) {
+          const res = await ttApi.syncLicense({
+            userId: appUserId,
+            displayName: nameToSync,
+            email: isValidEmailStrict(emailToSync) ? emailToSync : '',
+            phone: phoneToSync,
+            appVersion: APP_CLIENT_VERSION,
+            sessionsCount: sessions.length,
+            totalLaunches: totalLaunchesCount,
+          });
+
+          if (res?.state) {
+            setLicenseState((prev) => {
+              if (!prev.isVip && res.state!.isVip) {
+                playNotificationSound('start');
+                appendLog('מסלול VIP Pro אומת והופעל עבור מחשב זה!', 'info');
+                showToast('👑 מסלול VIP Pro הופעל ואומת מול השרת!', 'success');
+              } else if (prev.isVip && !res.state!.isVip && res.ok) {
+                appendLog('גישת ה-VIP הסתיימה או בוטלה בשרת. המערכת חזרה לגרסה החינמית.', 'warning');
+                showToast('גישת ה-VIP הסתיימה. המערכת חזרה לגרסה החינמית.', 'info');
+              }
+              return res.state!;
+            });
+          }
+
+          if (typeof res?.unreadReplies === 'number') {
+            setUnreadRepliesCount(res.unreadReplies);
+          }
+
+          if (res?.blockedByFilter && res.error) {
+            setFilterBlockedNotice(res.error);
+          } else {
+            setFilterBlockedNotice('');
+          }
+
+          if (res?.serverLockReason === 'bound_to_other_device') {
+            showToast('רישיון זה משויך למחשב אחר. שלח פנייה בטאב תמיכה לשחרור מכשיר.', 'warning');
+          }
+
+          if (res?.ok) {
+            const formattedSyncNow = new Date().toLocaleTimeString('he-IL', { hour: '2-digit', minute: '2-digit' });
+            localStorage.setItem('tt_last_server_sync', formattedSyncNow);
+            setLastServerSyncTime(formattedSyncNow);
+            if (isManual) {
+              showToast(
+                res.state?.isVip
+                  ? 'הסנכרון הושלם — מנוי VIP Pro פעיל ומאומת ✔️'
+                  : 'הסנכרון הושלם — החשבון מוגדר כרגע בגרסה החינמית ✔️',
+                'success'
+              );
+            }
+          } else if (isManual) {
+            showToast(res?.error || 'התוכנה פועלת כעת במצב אופליין.', 'warning');
+          }
+        }
+
+        // 2. משיכת הודעות מנהל כלליות/אישיות (עם בדיקת Content-Type להגנה מדפי חסימה)
+        const headers = {
+          apikey: SUPABASE_ANON_KEY,
+          Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+        };
+        const msgRes = await fetch(
+          `${SUPABASE_URL}/rest/v1/admin_messages?select=*&is_active=eq.true&order=created_at.desc`,
+          { method: 'GET', headers }
+        );
+        const contentType = (msgRes.headers.get('content-type') || '').toLowerCase();
+        if (msgRes.ok && contentType.includes('application/json')) {
+          const messages: AdminMessage[] = await msgRes.json();
+          if (Array.isArray(messages)) {
+            const forMeMessages = messages.filter((m) => {
+              const target = (m.target_user_id || '').trim().toUpperCase();
+              return !target || target === appUserId.toUpperCase();
+            });
+            setAllUserAdminMessages(forMeMessages);
+            const dismissedSet = new Set(dismissedMessageIdsRef.current.map(Number));
+            const relevant = forMeMessages.filter((m) => !dismissedSet.has(Number(m.id)));
+            setAdminMessagesQueue(relevant);
+          }
+        }
+      } catch {
+        if (isManual) {
+          showToast('לא ניתן להתחבר לשרת כרגע. התוכנה ממשיכה לעבוד אופליין.', 'warning');
+        }
+      } finally {
+        if (isManual) setIsSyncingServer(false);
+      }
+    },
+    [
+      ttApi,
+      appUserId,
+      userDisplayName,
+      userEmail,
+      userPhone,
+      sessions.length,
+      totalLaunchesCount,
+      appendLog,
+      showToast,
+      playNotificationSound,
+    ]
+  );
+
+  // אתחול הכספת המוצפנת + סנכרון מחזורי
   useEffect(() => {
+    let active = true;
+    (async () => {
+      if (ttApi?.getLicenseState) {
+        try {
+          const initial = await ttApi.getLicenseState();
+          if (active && initial) setLicenseState(initial);
+        } catch {
+          // ignore
+        }
+      }
+    })();
+
     const initialTimer = setTimeout(() => {
-      syncWithServer(false);
+      if (active) {
+        syncWithServer(false);
+        fetchSupportTickets();
+      }
     }, 2000);
 
     const pollInterval = setInterval(() => {
-      syncWithServer(false);
+      if (active) syncWithServer(false);
     }, 25000);
 
     const handleWindowFocus = () => {
-      syncWithServer(false);
+      if (active) syncWithServer(false);
     };
     window.addEventListener('focus', handleWindowFocus);
 
     return () => {
+      active = false;
       clearTimeout(initialTimer);
       clearInterval(pollInterval);
       window.removeEventListener('focus', handleWindowFocus);
     };
-  }, [syncWithServer]);
+  }, [ttApi, syncWithServer, fetchSupportTickets]);
+
+  // סימון תשובות המנהל כנקראו בעת פתיחת טאב הודעות ותמיכה
+  useEffect(() => {
+    if (showPersonalAreaModal && personalAreaTab === 'messages') {
+      fetchSupportTickets();
+      if (unreadRepliesCount > 0 && ttApi?.markTicketsRead) {
+        ttApi
+          .markTicketsRead({ userId: appUserId })
+          .then(() => {
+            setUnreadRepliesCount(0);
+            setSupportTickets((prev) => prev.map((t) => ({ ...t, user_read_reply: true })));
+          })
+          .catch(() => {});
+      }
+    }
+  }, [showPersonalAreaModal, personalAreaTab, unreadRepliesCount, ttApi, appUserId, fetchSupportTickets]);
 
   const handleDismissAdminMessage = (msgId: number) => {
     const normalizedId = Number(msgId);
@@ -531,51 +775,6 @@ export default function App() {
     setAdminMessagesQueue((prev) => prev.filter((m) => Number(m.id) !== normalizedId));
   };
 
-  // בדיקת תוקף מנוי שקטה ברקע (עם תקופת חסד של 14 יום ללא אינטרנט)
-  useEffect(() => {
-    const validateSubscriptionSilently = async () => {
-      if (!isVip || !savedLicenseKey) return;
-      if (verifyOfflineLicenseKey(savedLicenseKey, vipOwnerName)) return;
-
-      const oneDay = 24 * 60 * 60 * 1000;
-      const gracePeriod = 14 * 24 * 60 * 60 * 1000;
-      const now = Date.now();
-
-      if (now - lastValidated < oneDay) return;
-
-      try {
-        const res = await fetch('https://api.lemonsqueezy.com/v1/licenses/validate', {
-          method: 'POST',
-          headers: { 'Accept': 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: new URLSearchParams({ license_key: savedLicenseKey }).toString(),
-        });
-        const data = await res.json();
-
-        if (data.valid) {
-          setLastValidated(now);
-          localStorage.setItem('ls_last_validated', String(now));
-          appendLog('תוקף מנוי ה-VIP אומת בהצלחה מול שרת הרישיונות.', 'info');
-        } else {
-          setIsVip(false);
-          setSavedLicenseKey('');
-          localStorage.setItem('isVipUser', 'false');
-          localStorage.removeItem('ls_license_key');
-          appendLog('מנוי ה-VIP פג תוקף או בוטל. המערכת חזרה לגרסה החינמית.', 'warning');
-          showToast('תוקף מנוי ה-VIP פג או בוטל.', 'error');
-        }
-      } catch {
-        if (now - lastValidated > gracePeriod) {
-          setIsVip(false);
-          localStorage.setItem('isVipUser', 'false');
-          appendLog('עברו מעל 14 ימים ללא אימות מנוי מול השרת. נדרש חיבור לאינטרנט.', 'error');
-          showToast('נדרש חיבור לאינטרנט לאימות מנוי ה-VIP החודשי.', 'warning');
-        }
-      }
-    };
-
-    validateSubscriptionSilently();
-  }, [isVip, savedLicenseKey, lastValidated, vipOwnerName, appendLog, showToast]);
-
   // --- תכונות והגדרות VIP ---
   const [isMiniMode, setIsMiniMode] = useState(false);
   const isElectronEnv = useMemo(() => {
@@ -583,7 +782,6 @@ export default function App() {
     return Boolean(globalWin.ipcRenderer);
   }, []);
 
-  // סנכרון מצב המיני מול חלון ה-Electron האמיתי (כיווץ + הצמדה לפינת המסך מעל כל החלונות)
   useEffect(() => {
     const globalWin = window as unknown as { ipcRenderer?: IpcRendererLike };
     const ipc = globalWin.ipcRenderer;
@@ -651,6 +849,7 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
+    if (isResettingRef.current) return;
     localStorage.setItem('enableOvertime', String(enableOvertime));
     localStorage.setItem('overtimeThresholdHours', String(overtimeThresholdHours));
     localStorage.setItem('businessDetails', JSON.stringify(businessDetails));
@@ -658,7 +857,7 @@ export default function App() {
     localStorage.setItem('currentProjectId', currentProjectId);
   }, [enableOvertime, overtimeThresholdHours, businessDetails, projects, currentProjectId]);
 
-  // --- ניהול מצב הטיימר (ללא באג שניות בהדלקה) ---
+  // --- ניהול מצב הטיימר ---
   const [isWorking, setIsWorking] = useState<boolean>(() => localStorage.getItem('isWorking') === 'true');
   const [isPaused, setIsPaused] = useState<boolean>(() => localStorage.getItem('isPaused') === 'true');
   const [pauseSeconds, setPauseSeconds] = useState<number>(() => {
@@ -699,20 +898,26 @@ export default function App() {
 
   const [showVipPromoModal, setShowVipPromoModal] = useState(false);
 
-  // העתקה אוטומטית של המזהה בכל פתיחה של האזור האישי או חלון ה-VIP
   useEffect(() => {
     if (showVipPromoModal || showPersonalAreaModal) {
       autoCopyUserId(false);
     }
   }, [showVipPromoModal, showPersonalAreaModal, autoCopyUserId]);
 
-  // --- רשימת המתנה למסלול VIP (נפתח בקרוב) ---
-  const [waitlistName, setWaitlistName] = useState('');
-  const [waitlistContact, setWaitlistContact] = useState('');
+  // --- רשימת המתנה / בקשת VIP ---
+  const [waitlistName, setWaitlistName] = useState(() => userDisplayName);
+  const [waitlistContact, setWaitlistContact] = useState(() => userEmail);
   const [waitlistMessage, setWaitlistMessage] = useState('');
   const [isSubmittingWaitlist, setIsSubmittingWaitlist] = useState(false);
   const [waitlistJoined, setWaitlistJoined] = useState<boolean>(() => localStorage.getItem('vipWaitlistJoined') === 'true');
   const [showBetaCodeInput, setShowBetaCodeInput] = useState(false);
+
+  useEffect(() => {
+    if (showVipPromoModal) {
+      if (!waitlistName && userDisplayName) setWaitlistName(userDisplayName);
+      if (!waitlistContact && userEmail) setWaitlistContact(userEmail);
+    }
+  }, [showVipPromoModal, waitlistName, waitlistContact, userDisplayName, userEmail]);
 
   // --- מנגנון עדכונים אוטומטיים מרחוק ---
   const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
@@ -780,50 +985,150 @@ export default function App() {
     globalWin.ipcRenderer.send('check-for-update');
   };
 
+  // --- השלמת פרופיל חובה (מייל חובה + טלפון אופציונלי) ---
+  const handleCompleteOnboarding = async (e: FormEvent) => {
+    e.preventDefault();
+    const cleanName = onboardingName.trim();
+    const cleanEmail = normalizeEmailInput(onboardingEmail);
+    const cleanPhone = onboardingPhone.trim();
+
+    if (cleanName.length < 2) {
+      setOnboardingError('נא להזין שם מלא או שם עסק (לפחות 2 תווים).');
+      return;
+    }
+    if (!isValidEmailStrict(cleanEmail)) {
+      setOnboardingError('כתובת המייל אינה תקינה. ודא שאין רווחים או נקודות מיותרות (לדוגמה: name@gmail.com).');
+      return;
+    }
+
+    setOnboardingError('');
+    localStorage.setItem('tt_user_display_name', cleanName);
+    localStorage.setItem('tt_user_email', cleanEmail);
+    localStorage.setItem('tt_user_phone', cleanPhone);
+    localStorage.removeItem('tt_name_cleared');
+
+    setUserDisplayName(cleanName);
+    setUserEmail(cleanEmail);
+    setUserPhone(cleanPhone);
+
+    showToast(`ברוך הבא, ${cleanName}! הפרטים נשמרו ✔️`, 'success');
+    await syncWithServer(false, { displayName: cleanName, email: cleanEmail, phone: cleanPhone });
+  };
+
+  // --- שמירת פרופיל באזור האישי ---
+  const handleSaveProfile = async (e?: FormEvent) => {
+    if (e) e.preventDefault();
+    const cleanName = profileNameDraft.trim();
+    const cleanEmail = normalizeEmailInput(profileEmailDraft);
+    const cleanPhone = profilePhoneDraft.trim();
+
+    if (cleanName.length < 2) {
+      setProfileErrorMsg('שם התצוגה חייב להכיל לפחות 2 תווים.');
+      return;
+    }
+    if (!isValidEmailStrict(cleanEmail)) {
+      setProfileErrorMsg('כתובת המייל אינה תקינה (בדוק שאין רווחים או נקודה מיד אחרי ה-@).');
+      return;
+    }
+
+    setProfileErrorMsg('');
+    localStorage.setItem('tt_user_display_name', cleanName);
+    localStorage.setItem('tt_user_email', cleanEmail);
+    localStorage.setItem('tt_user_phone', cleanPhone);
+    localStorage.removeItem('tt_name_cleared');
+
+    setUserDisplayName(cleanName);
+    setUserEmail(cleanEmail);
+    setUserPhone(cleanPhone);
+
+    await syncWithServer(true, { displayName: cleanName, email: cleanEmail, phone: cleanPhone });
+  };
+
+  // --- שליחת פניית תמיכה דו-כיוונית (support_tickets) ---
+  const handleSendSupportTicket = async (e: FormEvent) => {
+    e.preventDefault();
+    const cleanMsg = ticketMessage.trim();
+    if (cleanMsg.length < 4) {
+      showToast('נא לכתוב הודעה קצרה (לפחות 4 תווים)', 'warning');
+      return;
+    }
+    if (!isValidEmailStrict(userEmail)) {
+      showToast('נדרשת כתובת מייל תקינה בפרופיל לפני שליחת פנייה', 'error');
+      return;
+    }
+    if (!ttApi?.createSupportTicket) {
+      showToast('שליחה ישירה זמינה בתוכנה המותקנת. ניתן להשתמש במייל הגיבוי.', 'info');
+      return;
+    }
+
+    setIsSendingTicket(true);
+    try {
+      const res = await ttApi.createSupportTicket({
+        userId: appUserId,
+        email: userEmail,
+        displayName: userDisplayName,
+        category: ticketCategory,
+        message: cleanMsg,
+        appVersion: APP_CLIENT_VERSION,
+        isVip,
+      });
+
+      if (res?.ok && res?.data?.ok !== false) {
+        setTicketMessage('');
+        showToast('📩 הפנייה נשלחה למנהל המערכת! התשובה תופיע כאן בתוכנה.', 'success');
+        appendLog(`נשלחה פניית תמיכה (${TICKET_CATEGORY_LABELS[ticketCategory]}).`, 'info');
+        await fetchSupportTickets();
+      } else {
+        showToast(res?.error || 'לא ניתן לשלוח כרגע. ניתן לפנות דרך המייל הישיר.', 'warning');
+      }
+    } finally {
+      setIsSendingTicket(false);
+    }
+  };
+
+  // --- בקשת VIP מתוך מודאל ה-VIP ---
   const handleJoinWaitlist = async () => {
-    if (!waitlistName.trim() || !waitlistContact.trim()) {
-      showToast('נא למלא שם ופרטי התקשרות (מייל או טלפון)', 'warning');
+    const cleanName = waitlistName.trim() || userDisplayName.trim();
+    const cleanEmail = normalizeEmailInput(waitlistContact || userEmail);
+    if (!cleanName || !isValidEmailStrict(cleanEmail)) {
+      showToast('נא למלא שם מלא וכתובת אימייל תקינה', 'warning');
       return;
     }
 
     setIsSubmittingWaitlist(true);
     try {
-      const contactValue = waitlistContact.trim();
-      const isEmailContact = contactValue.includes('@');
-      const fullLabel = `${waitlistName.trim()} (${contactValue})`;
       const customNote = waitlistMessage.trim();
-      const requestBodyText = customNote || 'בקשה לפתיחת מסלול VIP / הצטרפות לרשימת המתנה (מתוך תוכנת TimeTracker)';
+      const requestBodyText = customNote || 'בקשה לפתיחת מסלול VIP Pro (מתוך תוכנת TimeTracker v1.0.7)';
 
-      localStorage.removeItem('tt_name_cleared');
-      setUserDisplayName(fullLabel);
-      localStorage.setItem('tt_user_display_name', fullLabel);
+      // שליחה לטבלת support_tickets החדשה (דו-כיוונית)
+      let sentTicket = false;
+      if (ttApi?.createSupportTicket) {
+        const ticketRes = await ttApi.createSupportTicket({
+          userId: appUserId,
+          email: cleanEmail,
+          displayName: cleanName,
+          category: 'vip_request',
+          message: requestBodyText,
+          appVersion: APP_CLIENT_VERSION,
+          isVip,
+        });
+        sentTicket = Boolean(ticketRes?.ok && ticketRes?.data?.ok !== false);
+      }
 
+      // תאימות לאחור עם טבלת vip_requests הקיימת ב-admin.html + EmailJS
       const supabaseHeaders = {
-        'apikey': SUPABASE_ANON_KEY,
-        'Authorization': `Bearer ${SUPABASE_ANON_KEY}`,
+        apikey: SUPABASE_ANON_KEY,
+        Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
         'Content-Type': 'application/json',
       };
 
-      fetch(`${SUPABASE_URL}/rest/v1/rpc/sync_app_user`, {
-        method: 'POST',
-        headers: supabaseHeaders,
-        body: JSON.stringify({
-          p_user_id: appUserId,
-          p_app_version: APP_CLIENT_VERSION,
-          p_display_name: fullLabel,
-        }),
-      }).catch(() => {});
-
       const adminPanelPromise = fetch(`${SUPABASE_URL}/rest/v1/vip_requests`, {
         method: 'POST',
-        headers: {
-          ...supabaseHeaders,
-          'Prefer': 'return=minimal',
-        },
+        headers: { ...supabaseHeaders, Prefer: 'return=minimal' },
         body: JSON.stringify({
           user_id: appUserId,
-          user_name: waitlistName.trim(),
-          user_contact: contactValue,
+          user_name: cleanName,
+          user_contact: userPhone ? `${cleanEmail} | ${userPhone}` : cleanEmail,
           message: requestBodyText,
           status: 'pending',
         }),
@@ -837,12 +1142,12 @@ export default function App() {
           template_id: 'template_hzbvmvh',
           user_id: 'HUgogYMRMZ8QXQEXd',
           template_params: {
-            name: waitlistName.trim(),
-            email: isEmailContact ? contactValue : '',
-            phone: isEmailContact ? 'לא צוין' : contactValue,
-            user_name: waitlistName.trim(),
-            user_contact: contactValue,
-            message: `${requestBodyText}\nמזהה התקנה לפתיחה מרחוק: ${appUserId}`,
+            name: cleanName,
+            email: cleanEmail,
+            phone: userPhone || 'לא צוין',
+            user_name: cleanName,
+            user_contact: cleanEmail,
+            message: `${requestBodyText}\nמזהה התקנה: ${appUserId}\nקוד מחשב: ${licenseState.machineHash || 'לא זמין'}`,
           },
         }),
       });
@@ -851,26 +1156,67 @@ export default function App() {
       const sentToAdminPanel = adminResult.status === 'fulfilled' && adminResult.value.ok;
       const sentToEmail = emailResult.status === 'fulfilled' && emailResult.value.ok;
 
-      if (!sentToAdminPanel && !sentToEmail) {
+      if (!sentTicket && !sentToAdminPanel && !sentToEmail) {
         throw new Error('לא התקבל אישור מהשרת או משירות המייל');
       }
 
       setWaitlistJoined(true);
       localStorage.setItem('vipWaitlistJoined', 'true');
-      setWaitlistName('');
-      setWaitlistContact('');
       setWaitlistMessage('');
-      appendLog(
-        `בקשת VIP נשלחה בהצלחה${sentToAdminPanel ? ' (התקבלה במרכז הניהול)' : ''}.`,
-        'info'
-      );
+      appendLog('בקשת VIP נשלחה בהצלחה למנהל המערכת.', 'info');
       showToast('🎉 הבקשה נשלחה בהצלחה! נפתח לך גישה ונעדכן אותך בהקדם.', 'success');
+      fetchSupportTickets();
     } catch (err) {
       const message = err instanceof Error ? err.message : 'שגיאת רשת';
       appendLog(`שגיאה בשליחת בקשת VIP: ${message}`, 'warning');
       showToast('לא ניתן היה לשלוח כרגע. ודא חיבור לאינטרנט ונסה שוב.', 'error');
     } finally {
       setIsSubmittingWaitlist(false);
+    }
+  };
+
+  // --- הפעלת קוד רישיון מוגן (מקוון TT-... או אופליין חתום TT1....) ---
+  const handleActivateLicense = async () => {
+    const code = licenseInput.trim();
+    if (!code) {
+      showToast('נא להזין קוד הפעלה (TT-...) או קוד אופליין (TT1....)', 'warning');
+      return;
+    }
+
+    if (!ttApi?.activateLicense) {
+      showToast('הפעלת רישיון זמינה בתוכנת המחשב המותקנת.', 'info');
+      return;
+    }
+
+    setIsActivating(true);
+    try {
+      const res = await ttApi.activateLicense({
+        userId: appUserId,
+        code,
+        email: userEmail,
+        displayName: userDisplayName,
+      });
+
+      if (res?.state) setLicenseState(res.state);
+
+      if (res?.ok) {
+        setLicenseInput('');
+        setShowVipPromoModal(false);
+        playNotificationSound('start');
+        const successMsg = res.offlineActivated
+          ? '👑 קוד האופליין אומת וננעל למחשב זה בהצלחה!'
+          : '🎉 מזל טוב! מנוי VIP Pro הופעל וננעל למחשב זה!';
+        appendLog(successMsg, 'info');
+        showToast(successMsg, 'success');
+      } else {
+        const errMsg = res?.error || 'קוד הרישיון אינו תקין או שנוצל במחשב אחר.';
+        showToast(errMsg, 'error');
+        appendLog(`אימות רישיון נכשל: ${errMsg}`, 'warning');
+      }
+    } catch {
+      showToast('שגיאת תקשורת באימות הרישיון. בדוק חיבור לאינטרנט.', 'error');
+    } finally {
+      setIsActivating(false);
     }
   };
 
@@ -914,16 +1260,6 @@ export default function App() {
   const [filterType, setFilterType] = useState('month');
   const [viewMode, setViewMode] = useState<'active' | 'archived'>('active');
 
-  const [sessions, setSessions] = useState<Session[]>(() => {
-    try {
-      const saved = localStorage.getItem('workSessions');
-      const parsed = saved ? JSON.parse(saved) : [];
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
-    }
-  });
-
   const calculateEarningsForSeconds = useCallback(
     (totalSecs: number, rate: number): { earned: number; hasOvertime: boolean } => {
       const hours = Math.max(0, totalSecs) / 3600;
@@ -947,6 +1283,7 @@ export default function App() {
   const lastTickRef = useRef<number>(Date.now());
 
   useEffect(() => {
+    if (isResettingRef.current) return;
     localStorage.setItem('isWorking', String(isWorking));
     localStorage.setItem('isPaused', String(isPaused));
     localStorage.setItem('pauseSeconds', String(pauseSeconds));
@@ -954,10 +1291,12 @@ export default function App() {
   }, [isWorking, isPaused, pauseSeconds, startTime]);
 
   useEffect(() => {
+    if (isResettingRef.current) return;
     localStorage.setItem('workSessions', JSON.stringify(sessions));
   }, [sessions]);
 
   useEffect(() => {
+    if (isResettingRef.current) return;
     localStorage.setItem('hourlyRate', hourlyRate.toString());
     setProjects((prev) =>
       prev.map((p) => (p.id === 'default' && !isVip ? { ...p, hourlyRate } : p))
@@ -1129,83 +1468,6 @@ export default function App() {
     setShowModal(false);
     lastTickRef.current = Date.now();
     appendLog('סיום המשמרת בוטל – השעון ממשיך לרוץ.', 'info');
-  };
-
-  // --- הפעלת רישיון VIP ---
-  const handleActivateLicense = async () => {
-    const code = licenseInput.trim();
-    if (!code) {
-      showToast('נא להזין קוד רישיון', 'warning');
-      return;
-    }
-
-    if (code.toUpperCase() === 'ADMIN-KEYGEN') {
-      setLicenseInput('');
-      setShowVipPromoModal(false);
-      setShowKeygenModal(true);
-      showToast('נפתח מחולל רישיונות מנהל מערכת 🔐', 'info');
-      return;
-    }
-
-    if (verifyOfflineLicenseKey(code, licenseClientInput)) {
-      const now = Date.now();
-      setIsVip(true);
-      setSavedLicenseKey(code.toUpperCase());
-      setLastValidated(now);
-      if (licenseClientInput.trim()) {
-        localStorage.removeItem('tt_name_cleared');
-        setVipOwnerName(licenseClientInput.trim());
-      }
-      localStorage.setItem('isVipUser', 'true');
-      localStorage.setItem('ls_license_key', code.toUpperCase());
-      localStorage.setItem('ls_last_validated', String(now));
-      setShowVipPromoModal(false);
-      setLicenseInput('');
-      playNotificationSound('start');
-      appendLog('רישיון VIP הופעל בהצלחה! כל הפיצ׳רים פתוחים.', 'info');
-      showToast('🎉 מזל טוב! גרסת ה-VIP הופעלה בהצלחה!', 'success');
-      return;
-    }
-
-    setIsActivating(true);
-    try {
-      const res = await fetch('https://api.lemonsqueezy.com/v1/licenses/validate', {
-        method: 'POST',
-        headers: { 'Accept': 'application/json', 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: new URLSearchParams({ license_key: code }).toString(),
-      });
-
-      const data = await res.json();
-      if (data.valid) {
-        const now = Date.now();
-        const customerName = data.meta?.customer_name || licenseClientInput.trim() || '';
-        setIsVip(true);
-        setSavedLicenseKey(code);
-        setLastValidated(now);
-        if (customerName) {
-          localStorage.removeItem('tt_name_cleared');
-          setVipOwnerName(customerName);
-        }
-
-        localStorage.setItem('isVipUser', 'true');
-        localStorage.setItem('ls_license_key', code);
-        localStorage.setItem('ls_last_validated', String(now));
-        localStorage.setItem('vipOwnerName', customerName);
-
-        setShowVipPromoModal(false);
-        setLicenseInput('');
-        playNotificationSound('start');
-        appendLog('מנוי סליקה אומת והופעל בהצלחה אוטומטית.', 'info');
-        showToast('🎉 מנוי ה-VIP אומת והופעל בהצלחה!', 'success');
-      } else {
-        showToast(data.error || 'קוד הרישיון אינו תקין או שפג תוקפו.', 'error');
-        appendLog(`אימות רישיון נכשל: ${data.error || 'לא תקין'}`, 'warning');
-      }
-    } catch {
-      showToast('שגיאת תקשורת באימות הרישיון. בדוק חיבור לאינטרנט.', 'error');
-    } finally {
-      setIsActivating(false);
-    }
   };
 
   // --- פונקציות VIP: משמרת ידנית, פרויקטים, ייצוא וגיבוי ---
@@ -1430,11 +1692,11 @@ export default function App() {
     );
   };
 
-  // --- אפשרויות איפוס מערכת מבוקרות למשתמש ---
+  // --- אפשרויות איפוס מופרדות (משמרות בלבד / איפוס מלא כולל התנתקות מרישיון) ---
   const handleResetSessionsOnly = () => {
     askConfirm(
       'איפוס משמרות וטיימר בלבד',
-      'פעולה זו תמחק את כל המשמרות הפעילות, הארכיון והטיימר הפעיל.\nההגדרות, הפרויקטים, התעריף וסטטוס ה-VIP שלך יישארו שמורים.\nהאם להמשיך?',
+      'פעולה זו תמחק את כל המשמרות הפעילות, הארכיון והטיימר הפעיל.\nהפרופיל, ההגדרות, הפרויקטים וסטטוס ה-VIP שלך יישארו שמורים.\nהאם להמשיך?',
       () => {
         setIsWorking(false);
         setIsPaused(false);
@@ -1457,8 +1719,9 @@ export default function App() {
         localStorage.setItem('isPaused', 'false');
 
         setShowSettingsModal(false);
+        setShowPersonalAreaModal(false);
         appendLog('בוצע איפוס משמרות וטיימר על ידי המשתמש.', 'warning');
-        showToast('כל המשמרות והטיימר אופסו בהצלחה.', 'success');
+        showToast('כל המשמרות והטיימר אופסו (הפרופיל והרישיון נשמרו) ✔️', 'success');
       },
       'אפס משמרות',
       'ביטול'
@@ -1467,61 +1730,71 @@ export default function App() {
 
   const handleFullSystemReset = () => {
     askConfirm(
-      'איפוס מלא של המערכת להגדרות יצרן',
-      'פעולה זו תאפס לחלוטין את כל המשמרות, הפרויקטים, פרטי העסק, שם התצוגה, התעריף השעתי, מפתח ה-AI והעדפות התצוגה.\nמזהה ההתקנה וסטטוס ה-VIP שלך יישמרו כדי שלא תאבד גישה.\nמומלץ להוריד גיבוי לפני האיפוס. האם להמשיך?',
-      () => {
-        setIsWorking(false);
-        setIsPaused(false);
-        setSeconds(0);
-        setPauseSeconds(0);
-        setStartTime(null);
-        setNoteText('');
-        setShowModal(false);
-        setSessions([]);
-        setHourlyRate(60);
-        setProjects([{ id: 'default', name: 'פרויקט נוכחי (ראשי)', hourlyRate: 60, color: '#10b981' }]);
-        setCurrentProjectId('default');
-        setProjectFilter('all');
-        setEnableOvertime(false);
-        setBusinessDetails({ businessName: '', businessId: '', clientName: '', bankName: '', bankBranch: '', bankAccount: '' });
-        setAiApiKey('');
-        setThemeMode('auto');
-        setUserDisplayName('');
-        setVipOwnerName('');
-        setWaitlistJoined(false);
-        setCollapsedDates({});
-        setArchiveMonth('all');
-        setFilterType('month');
-        setViewMode('active');
-        setLogs([]);
+      'איפוס מלא והתנתקות מרישיון',
+      'אזהרה: פעולה זו תאפס לחלוטין את כל המשמרות, הפרויקטים, הפרופיל, ההגדרות ותנתק את רישיון ה-VIP המקומי מהמחשב הזה (תוחזר למסלול החינמי ולמסך הגדרת הפרופיל).\nמומלץ להוריד גיבוי לפני האיפוס. האם להמשיך?',
+      async () => {
+        isResettingRef.current = true;
+        try {
+          if (ttApi?.clearLicenseVault) {
+            const cleared = await ttApi.clearLicenseVault();
+            setLicenseState(cleared || DEFAULT_LICENSE_STATE);
+          } else {
+            setLicenseState(DEFAULT_LICENSE_STATE);
+          }
 
-        const keysToClear = [
-          'workSessions',
-          'currentSeconds',
-          'pauseSeconds',
-          'startTime',
-          'lastTickTime',
-          'hourlyRate',
-          'vipProjects',
-          'currentProjectId',
-          'enableOvertime',
-          'overtimeThresholdHours',
-          'businessDetails',
-          'aiApiKey',
-          'tt_theme_mode',
-          'tt_user_display_name',
-          'vipOwnerName',
-          'vipWaitlistJoined',
-        ];
-        keysToClear.forEach((k) => localStorage.removeItem(k));
-        localStorage.setItem('tt_name_cleared', 'true');
-        localStorage.setItem('isWorking', 'false');
-        localStorage.setItem('isPaused', 'false');
+          localStorage.clear();
+          const freshId = getOrCreateAppUserId();
+          setAppUserId(freshId);
 
-        setShowSettingsModal(false);
-        showToast('המערכת אופסה במלואה להגדרות ברירת המחדל ✔️', 'success');
+          setIsWorking(false);
+          setIsPaused(false);
+          setSeconds(0);
+          setPauseSeconds(0);
+          setStartTime(null);
+          setNoteText('');
+          setShowModal(false);
+          setSessions([]);
+          setHourlyRate(60);
+          setProjects([{ id: 'default', name: 'פרויקט נוכחי (ראשי)', hourlyRate: 60, color: '#10b981' }]);
+          setCurrentProjectId('default');
+          setProjectFilter('all');
+          setEnableOvertime(false);
+          setBusinessDetails({ businessName: '', businessId: '', clientName: '', bankName: '', bankBranch: '', bankAccount: '' });
+          setAiApiKey('');
+          setThemeMode('auto');
+          setUserDisplayName('');
+          setUserEmail('');
+          setUserPhone('');
+          setOnboardingName('');
+          setOnboardingEmail('');
+          setOnboardingPhone('');
+          setOnboardingError('');
+          setWaitlistName('');
+          setWaitlistContact('');
+          setWaitlistJoined(false);
+          setSupportTickets([]);
+          setUnreadRepliesCount(0);
+          setAllUserAdminMessages([]);
+          setAdminMessagesQueue([]);
+          setLastServerSyncTime('');
+          setFilterBlockedNotice('');
+          setCollapsedDates({});
+          setArchiveMonth('all');
+          setFilterType('month');
+          setViewMode('active');
+          setLogs([]);
+
+          setShowSettingsModal(false);
+          setShowPersonalAreaModal(false);
+          setShowVipPromoModal(false);
+          showToast('המערכת אופסה במלואה והרישיון נותק מהמחשב ✔️', 'success');
+        } finally {
+          setTimeout(() => {
+            isResettingRef.current = false;
+          }, 300);
+        }
       },
-      'כן, אפס הכל',
+      'כן, אפס והתנתק',
       'ביטול'
     );
   };
@@ -1738,7 +2011,19 @@ export default function App() {
     }
   };
 
-  // --- אסימוני עיצוב אחידים ליום ולילה (נקי, קריא ויוקרתי) ---
+  // תיקון באג 1.0.6: שם התצוגה המעודכן (userDisplayName) תמיד קודם ל-ownerName של הרישיון
+  const displayNameForHeader = userDisplayName.trim() || licenseState.ownerName.trim() || 'האזור האישי שלי';
+  const totalUnreadNotifications = unreadRepliesCount + adminMessagesQueue.length;
+
+  const directSupportMailto = useMemo(() => {
+    const subject = encodeURIComponent(`פניית תמיכה TimeTracker v${APP_CLIENT_VERSION} (${appUserId})`);
+    const body = encodeURIComponent(
+      `שלום,\n\nשם: ${userDisplayName}\nאימייל: ${userEmail}\nטלפון: ${userPhone || 'לא צוין'}\nמזהה התקנה: ${appUserId}\nקוד מחשב: ${licenseState.machineHash || 'לא זמין'}\nמסלול: ${isVip ? 'VIP Pro' : 'חינמי'}\n\nתוכן הפנייה:\n`
+    );
+    return `mailto:${SUPPORT_EMAIL}?subject=${subject}&body=${body}`;
+  }, [appUserId, userDisplayName, userEmail, userPhone, licenseState.machineHash, isVip]);
+
+  // --- אסימוני עיצוב אחידים ליום ולילה (העיצוב המקורי של 1.0.6 במלואו) ---
   const ui = {
     pageBg: isDark
       ? 'bg-[#0B1120] text-slate-100'
@@ -1909,7 +2194,7 @@ export default function App() {
       />
 
       {/* התראות צפות (Toast Notifications) */}
-      <div className="fixed bottom-6 left-6 z-[110] flex flex-col gap-2 max-w-sm w-full pointer-events-none print:hidden">
+      <div className="fixed bottom-6 left-6 z-[130] flex flex-col gap-2 max-w-sm w-full pointer-events-none print:hidden">
         {toasts.map((t) => (
           <div
             key={t.id}
@@ -1985,7 +2270,7 @@ export default function App() {
         )}
       </div>
 
-      {/* סרגל ניווט עליון מינימליסטי, נקי ומאורגן */}
+      {/* סרגל ניווט עליון מינימליסטי, נקי ומאורגן (עיצוב 1.0.6 המקורי) */}
       <nav className={`w-full max-w-5xl backdrop-blur-xl border rounded-2xl px-4 py-2.5 flex flex-wrap justify-between items-center mb-8 print:hidden z-10 gap-3 transition-colors duration-500 ${ui.surface}`}>
         <div className="flex flex-wrap items-center gap-2">
           <button
@@ -2009,8 +2294,10 @@ export default function App() {
             }`}>
               {isVip ? 'VIP' : 'חינמי'}
             </span>
-            {adminMessagesQueue.length > 0 && (
-              <span className="w-2 h-2 rounded-full bg-amber-400 animate-ping"></span>
+            {totalUnreadNotifications > 0 && (
+              <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-rose-500 text-white text-[10px] font-bold flex items-center justify-center">
+                {totalUnreadNotifications}
+              </span>
             )}
           </button>
 
@@ -2030,7 +2317,9 @@ export default function App() {
             }`}
           >
             <span>👑</span>
-            <span>{isVip ? (vipOwnerName ? `לקוחות • ${vipOwnerName}` : 'לקוחות VIP') : 'VIP'}</span>
+            <span className="max-w-[160px] truncate">
+              {isVip ? (userDisplayName ? `לקוחות • ${userDisplayName}` : 'לקוחות VIP') : 'VIP'}
+            </span>
           </button>
 
           <button
@@ -2091,8 +2380,78 @@ export default function App() {
         </div>
       </nav>
 
-      {/* אזור מרכזי: כותרת שקטה וכרטיס השעון */}
+      {/* אזור מרכזי: באנרים חשובים (אופליין 14 יום / עדכונים), כותרת שקטה וכרטיס השעון */}
       <div className="w-full max-w-5xl flex flex-col items-center space-y-5 mb-10 print:hidden z-10">
+        {/* התראת אופליין דחופה (ימים 11–14) */}
+        {licenseState.offlineStatus === 'urgent' && (
+          <div className={`w-full max-w-2xl px-4 py-3 rounded-2xl border flex flex-wrap items-center justify-between gap-3 text-xs sm:text-sm ${
+            isDark
+              ? 'bg-amber-500/15 border-amber-500/40 text-amber-200'
+              : 'bg-amber-50 border-amber-300 text-amber-900'
+          }`}>
+            <span className="font-semibold">
+              ⚠️ מצב אופליין — נותרו <strong>{licenseState.offlineDaysLeft ?? 1} ימים</strong> לחיבור קצר לאינטרנט להמשך VIP.
+            </span>
+            <button
+              onClick={() => syncWithServer(true)}
+              disabled={isSyncingServer}
+              className="bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold px-3.5 py-1.5 rounded-xl text-xs transition-all"
+            >
+              {isSyncingServer ? 'מסנכרן...' : '🔄 נסה לסנכרן עכשיו'}
+            </button>
+          </div>
+        )}
+
+        {/* התראת פקיעת חלון אופליין (מעל 14 יום) או אי-התאמת שעון */}
+        {(licenseState.offlineStatus === 'expired' || licenseState.offlineStatus === 'clock_tampered') && (
+          <div className={`w-full max-w-2xl px-4 py-3 rounded-2xl border flex flex-wrap items-center justify-between gap-3 text-xs sm:text-sm ${
+            isDark
+              ? 'bg-rose-500/15 border-rose-500/40 text-rose-200'
+              : 'bg-rose-50 border-rose-300 text-rose-900'
+          }`}>
+            <span className="font-semibold">
+              🔒 {licenseState.lockReason || 'מנוי ה-VIP מושהה זמנית עד לחיבור קצר לאינטרנט לאימות מחדש.'}
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={() => syncWithServer(true)}
+                className="bg-rose-600 hover:bg-rose-500 text-white font-bold px-3.5 py-1.5 rounded-xl text-xs transition-all"
+              >
+                🔄 אמת עכשיו
+              </button>
+              <button
+                onClick={() => {
+                  setPersonalAreaTab('overview');
+                  setShowPersonalAreaModal(true);
+                }}
+                className={`px-3 py-1.5 rounded-xl border text-xs font-bold ${ui.ghostBtn}`}
+              >
+                קוד אופליין
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* התראה עדינה במקרה של חסימת סינון (נטפרי / נתיב) */}
+        {filterBlockedNotice && (
+          <div className={`w-full max-w-2xl px-4 py-3 rounded-2xl border flex flex-wrap items-center justify-between gap-3 text-xs ${
+            isDark
+              ? 'bg-indigo-500/15 border-indigo-500/35 text-indigo-200'
+              : 'bg-indigo-50 border-indigo-200 text-indigo-900'
+          }`}>
+            <span>🛡️ {filterBlockedNotice}</span>
+            <button
+              onClick={() => {
+                setPersonalAreaTab('overview');
+                setShowPersonalAreaModal(true);
+              }}
+              className="bg-indigo-600 hover:bg-indigo-500 text-white font-bold px-3 py-1.5 rounded-xl text-xs"
+            >
+              קוד מחשב ואופליין
+            </button>
+          </div>
+        )}
+
         {updateStatus && updateStatus.type !== 'not-available' && (
           <div className={`backdrop-blur-md border p-4 rounded-2xl w-full max-w-md text-center relative transition-colors ${ui.surface}`}>
             {(updateStatus.type === 'error' || updateStatus.type === 'available' || updateStatus.type === 'downloaded') && (
@@ -2550,9 +2909,205 @@ export default function App() {
         </div>
       </footer>
 
+      {/* --- מודאל השלמת פרטים ומייל חובה (עולה לאחר 3 שניות בעיצוב פרימיום) --- */}
+      {needsProfileCompletion && showOnboardingWizard && (
+        <div className={`fixed inset-0 flex items-center justify-center z-[120] p-4 print:hidden ${ui.modalBackdrop}`}>
+          <div className={`relative rounded-[2.25rem] w-full max-w-[460px] border text-right overflow-hidden max-h-[92vh] flex flex-col ${ui.modalSurface}`}>
+            {/* פס מיתוג עליון עדין בגווני המותג */}
+            <div className="h-1.5 w-full bg-gradient-to-l from-emerald-400 via-cyan-400 to-amber-400 shrink-0" />
+
+            {/* זוהר רקע עדין לחלק העליון */}
+            <div className="pointer-events-none absolute -top-16 -right-16 w-48 h-48 rounded-full bg-emerald-500/15 blur-3xl" />
+            <div className="pointer-events-none absolute -top-12 -left-16 w-44 h-44 rounded-full bg-cyan-500/15 blur-3xl" />
+
+            <div className="relative z-10 p-6 sm:p-8 overflow-y-auto space-y-5">
+              {/* כותרת וסמל מותג */}
+              <div className="text-center space-y-3">
+                <div className="flex flex-col items-center gap-2.5">
+                  <div className={`w-14 h-14 rounded-2xl flex items-center justify-center border shadow-lg ${
+                    isDark
+                      ? 'bg-gradient-to-br from-emerald-500/20 via-cyan-500/15 to-slate-900 border-emerald-400/35 shadow-emerald-950/50'
+                      : 'bg-gradient-to-br from-emerald-50 via-cyan-50 to-white border-emerald-200 shadow-emerald-100'
+                  }`}>
+                    <svg className="w-8 h-8" viewBox="0 0 48 48" fill="none" aria-hidden="true">
+                      <circle cx="24" cy="24" r="18" className={isDark ? 'stroke-emerald-400' : 'stroke-emerald-600'} strokeWidth="2.8" strokeOpacity="0.3" />
+                      <path d="M24 6A18 18 0 0 1 42 24" className={isDark ? 'stroke-cyan-400' : 'stroke-cyan-600'} strokeWidth="3" strokeLinecap="round" />
+                      <path d="M24 14V24L31 28" className={isDark ? 'stroke-emerald-300' : 'stroke-emerald-600'} strokeWidth="3" strokeLinecap="round" strokeLinejoin="round" />
+                      <circle cx="24" cy="24" r="2.8" className={isDark ? 'fill-amber-300' : 'fill-amber-500'} />
+                    </svg>
+                  </div>
+
+                  <span className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold border ${
+                    isDark
+                      ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
+                      : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                  }`}>
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                    הגדרה חד-פעמית • 15 שניות
+                  </span>
+                </div>
+
+                <div>
+                  <h3 className={`text-2xl font-extrabold tracking-tight ${ui.textPrimary}`}>
+                    ברוך הבא ל-TimeTracker
+                  </h3>
+                  <p className={`text-xs sm:text-sm mt-1.5 leading-relaxed ${ui.textSecondary}`}>
+                    הזן שם וכתובת אימייל כדי לשמור את הרישיון שלך, לקבל תמיכה ישירה ועדכונים שוטפים.
+                  </p>
+                </div>
+
+                {/* 3 תגיות אמון מעוצבות */}
+                <div className="grid grid-cols-3 gap-2 pt-1">
+                  <div className={`px-2 py-2 rounded-xl border text-center ${ui.subtleSurface}`}>
+                    <div className="text-sm mb-0.5">🔒</div>
+                    <div className={`text-[10px] font-bold leading-tight ${ui.textSecondary}`}>שעות שמורות מקומית</div>
+                  </div>
+                  <div className={`px-2 py-2 rounded-xl border text-center ${ui.subtleSurface}`}>
+                    <div className="text-sm mb-0.5">👑</div>
+                    <div className={`text-[10px] font-bold leading-tight ${ui.textSecondary}`}>שמירת רישיון VIP</div>
+                  </div>
+                  <div className={`px-2 py-2 rounded-xl border text-center ${ui.subtleSurface}`}>
+                    <div className="text-sm mb-0.5">💬</div>
+                    <div className={`text-[10px] font-bold leading-tight ${ui.textSecondary}`}>תמיכה ישירה בתוכנה</div>
+                  </div>
+                </div>
+              </div>
+
+              {/* הודעת שדרוג חלק למשתמשי 1.0.6 אם חולץ מייל אוטומטית */}
+              {Boolean(legacyMigration.extractedEmail) && !userEmail && (
+                <div className={`px-3.5 py-2.5 rounded-xl border text-xs flex items-center gap-2 ${
+                  isDark
+                    ? 'bg-cyan-500/10 border-cyan-500/30 text-cyan-200'
+                    : 'bg-cyan-50 border-cyan-200 text-cyan-800'
+                }`}>
+                  <span>✨</span>
+                  <span>זיהינו את הפרטים שלך מהגרסה הקודמת ומילאנו אותם עבורך — רק בדוק ואשר.</span>
+                </div>
+              )}
+
+              <form onSubmit={handleCompleteOnboarding} className="space-y-4">
+                {/* שדה שם */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <label className={`text-xs font-bold ${ui.textSecondary}`}>שם מלא / שם עסק</label>
+                    <span className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${
+                      isDark ? 'bg-emerald-500/15 text-emerald-300' : 'bg-emerald-50 text-emerald-700'
+                    }`}>חובה</span>
+                  </div>
+                  <div className="relative">
+                    <span className={`pointer-events-none absolute right-3.5 top-1/2 -translate-y-1/2 ${ui.textMuted}`}>
+                      <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
+                        <circle cx="12" cy="7" r="4" />
+                      </svg>
+                    </span>
+                    <input
+                      type="text"
+                      required
+                      value={onboardingName}
+                      onChange={(e) => {
+                        setOnboardingName(e.target.value);
+                        if (onboardingError) setOnboardingError('');
+                      }}
+                      placeholder="לדוגמה: ישראל ישראלי"
+                      className={`w-full pr-10 pl-3.5 py-3 rounded-xl border text-sm outline-none transition-all focus:ring-2 focus:ring-emerald-500/25 ${ui.input}`}
+                      autoFocus
+                    />
+                  </div>
+                </div>
+
+                {/* שדה מייל חובה עם חיווי תקינות חי */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <label className={`text-xs font-bold ${ui.textSecondary}`}>כתובת אימייל</label>
+                    <span className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${
+                      isValidEmailStrict(onboardingEmail)
+                        ? isDark ? 'bg-emerald-500/20 text-emerald-300' : 'bg-emerald-100 text-emerald-800'
+                        : isDark ? 'bg-emerald-500/15 text-emerald-300' : 'bg-emerald-50 text-emerald-700'
+                    }`}>
+                      {isValidEmailStrict(onboardingEmail) ? '✓ מייל תקין' : 'חובה'}
+                    </span>
+                  </div>
+                  <div className="relative">
+                    <span className={`pointer-events-none absolute right-3.5 top-1/2 -translate-y-1/2 ${
+                      isValidEmailStrict(onboardingEmail)
+                        ? isDark ? 'text-emerald-400' : 'text-emerald-600'
+                        : ui.textMuted
+                    }`}>
+                      <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                        <rect width="20" height="16" x="2" y="4" rx="2" />
+                        <path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7" />
+                      </svg>
+                    </span>
+                    <input
+                      type="email"
+                      required
+                      dir="ltr"
+                      value={onboardingEmail}
+                      onChange={(e) => {
+                        setOnboardingEmail(e.target.value);
+                        if (onboardingError) setOnboardingError('');
+                      }}
+                      placeholder="name@gmail.com"
+                      className={`w-full text-right pr-10 pl-3.5 py-3 rounded-xl border text-sm outline-none transition-all focus:ring-2 focus:ring-emerald-500/25 ${ui.input}`}
+                    />
+                  </div>
+                </div>
+
+                {/* שדה טלפון אופציונלי */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <label className={`text-xs font-semibold ${ui.textMuted}`}>טלפון / וואטסאפ</label>
+                    <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-md ${
+                      isDark ? 'bg-white/5 text-slate-400' : 'bg-slate-100 text-slate-500'
+                    }`}>אופציונלי</span>
+                  </div>
+                  <div className="relative">
+                    <span className={`pointer-events-none absolute right-3.5 top-1/2 -translate-y-1/2 ${ui.textMuted}`}>
+                      <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z" />
+                      </svg>
+                    </span>
+                    <input
+                      type="tel"
+                      dir="ltr"
+                      value={onboardingPhone}
+                      onChange={(e) => setOnboardingPhone(e.target.value)}
+                      placeholder="050-0000000"
+                      className={`w-full text-right pr-10 pl-3.5 py-3 rounded-xl border text-sm outline-none transition-all focus:ring-2 focus:ring-emerald-500/25 ${ui.input}`}
+                    />
+                  </div>
+                </div>
+
+                {onboardingError && (
+                  <div className={`p-3 rounded-xl border text-xs font-semibold flex items-center gap-2 ${
+                    isDark ? 'bg-rose-500/15 border-rose-500/35 text-rose-300' : 'bg-rose-50 border-rose-200 text-rose-700'
+                  }`}>
+                    <span>⚠️</span>
+                    <span>{onboardingError}</span>
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  className="w-full py-3.5 px-5 rounded-2xl font-extrabold text-sm text-white bg-gradient-to-l from-emerald-600 via-emerald-500 to-cyan-600 hover:from-emerald-500 hover:to-cyan-500 shadow-[0_10px_28px_rgba(16,185,129,0.32)] transition-all active:scale-[0.99] flex items-center justify-center gap-2"
+                >
+                  <span>שמור והתחל לעבוד</span>
+                  <span>🚀</span>
+                </button>
+
+                <p className={`text-[11px] text-center leading-relaxed pt-0.5 ${ui.textMuted}`}>
+                  🛡️ המשמרות, הסכומים ופרטי הלקוחות שלך נשארים שמורים 100% במחשב שלך בלבד.
+                </p>
+              </form>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* --- מודאל אישור מותאם אישית --- */}
       {confirmDialog && confirmDialog.isOpen && (
-        <div className={`fixed inset-0 flex items-center justify-center z-[105] p-4 print:hidden ${ui.modalBackdrop}`}>
+        <div className={`fixed inset-0 flex items-center justify-center z-[125] p-4 print:hidden ${ui.modalBackdrop}`}>
           <div className={`p-7 rounded-[2rem] w-full max-w-md border text-right ${ui.modalSurface}`}>
             <h3 className={`text-xl font-bold mb-2.5 ${ui.textPrimary}`}>{confirmDialog.title}</h3>
             <p className={`mb-6 text-sm leading-relaxed whitespace-pre-line ${ui.textSecondary}`}>{confirmDialog.message}</p>
@@ -2863,41 +3418,41 @@ export default function App() {
               </div>
 
               <div className={`pt-5 border-t ${ui.divider}`}>
-                <label className={`block text-xs font-bold mb-2 ${isDark ? 'text-emerald-300' : 'text-emerald-700'}`}>🌐 מזהה התקנה וסנכרון ענן</label>
-                <div className={`p-3.5 rounded-xl border space-y-3 ${ui.subtleSurface}`}>
+                <label className={`block text-xs font-bold mb-2 ${isDark ? 'text-emerald-300' : 'text-emerald-700'}`}>🌐 חשבון, מזהה התקנה וסנכרון</label>
+                <div className={`p-3.5 rounded-xl border space-y-2.5 ${ui.subtleSurface}`}>
                   <div className="flex items-center justify-between gap-2">
-                    <div>
-                      <span className={`text-[11px] block ${ui.textMuted}`}>מזהה אישי:</span>
-                      <span className={`font-mono font-bold text-sm select-all ${isDark ? 'text-amber-300' : 'text-amber-700'}`} dir="ltr">{appUserId}</span>
+                    <div className="min-w-0">
+                      <span className={`text-xs font-bold block truncate ${ui.textPrimary}`}>{userDisplayName}</span>
+                      <span className={`text-[11px] block truncate ${ui.textMuted}`} dir="ltr">{userEmail}</span>
                     </div>
                     <button
                       onClick={() => {
-                        navigator.clipboard?.writeText(appUserId);
-                        showToast('מזהה ההתקנה הועתק!', 'success');
+                        setShowSettingsModal(false);
+                        setPersonalAreaTab('overview');
+                        setShowPersonalAreaModal(true);
                       }}
-                      className={`text-xs px-3 py-1.5 rounded-lg border font-medium ${ui.ghostBtn}`}
+                      className={`text-xs px-3 py-1.5 rounded-lg border font-semibold whitespace-nowrap ${ui.ghostBtn}`}
                     >
-                      📋 העתק
+                      ✏️ ערוך פרופיל
                     </button>
                   </div>
-                  <input
-                    type="text"
-                    value={userDisplayName}
-                    onChange={(e) => setUserDisplayName(e.target.value)}
-                    placeholder="השם או האימייל שלך..."
-                    className={`w-full p-2.5 rounded-lg border text-xs outline-none ${ui.input}`}
-                  />
-                  <button
-                    onClick={() => syncWithServer(true)}
-                    disabled={isSyncingServer}
-                    className={`w-full py-2 rounded-lg text-xs font-bold border transition-all disabled:opacity-50 ${
-                      isDark
-                        ? 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border-emerald-500/30'
-                        : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border-emerald-200'
-                    }`}
-                  >
-                    {isSyncingServer ? 'מסנכרן מול השרת...' : '🔄 סנכרן סטטוס מול השרת'}
-                  </button>
+                  <div className={`flex items-center justify-between gap-2 pt-2 border-t ${ui.divider}`}>
+                    <div>
+                      <span className={`text-[11px] block ${ui.textMuted}`}>מזהה התקנה:</span>
+                      <span className={`font-mono font-bold text-xs select-all ${isDark ? 'text-amber-300' : 'text-amber-700'}`} dir="ltr">{appUserId}</span>
+                    </div>
+                    <button
+                      onClick={() => syncWithServer(true)}
+                      disabled={isSyncingServer}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition-all disabled:opacity-50 ${
+                        isDark
+                          ? 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border-emerald-500/30'
+                          : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border-emerald-200'
+                      }`}
+                    >
+                      {isSyncingServer ? 'מסנכרן...' : '🔄 סנכרן'}
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -3058,7 +3613,7 @@ export default function App() {
               <div className={`pt-5 border-t ${ui.divider}`}>
                 <label className={`block text-xs font-bold mb-1 ${isDark ? 'text-rose-300' : 'text-rose-600'}`}>🔄 איפוס נתונים ומערכת</label>
                 <p className={`text-[11px] mb-3 ${ui.textMuted}`}>
-                  התחלה מחדש בצורה נקייה. מזהה ההתקנה וסטטוס ה-VIP שלך נשמרים גם לאחר האיפוס.
+                  "אפס משמרות" שומר את הפרופיל וה-VIP. "איפוס מלא" מנקה גם את כספת הרישיון ומחזיר למסלול החינמי.
                 </p>
                 <div className="flex gap-2.5">
                   <button
@@ -3079,7 +3634,7 @@ export default function App() {
                         : 'bg-rose-50 hover:bg-rose-100 text-rose-700 border-rose-200'
                     }`}
                   >
-                    ⚠️ איפוס מלא
+                    ⚠️ איפוס מלא והתנתק
                   </button>
                 </div>
               </div>
@@ -3199,7 +3754,7 @@ export default function App() {
         </div>
       )}
 
-      {/* --- מודאל VIP: נפתח בקרוב + רשימת המתנה --- */}
+      {/* --- מודאל VIP: בקשת שדרוג + הפעלת קוד מוגן --- */}
       {showVipPromoModal && (
         <div className={`fixed inset-0 flex items-center justify-center z-50 p-4 print:hidden ${ui.modalBackdrop}`}>
           <div className={`p-7 sm:p-8 rounded-[2.25rem] w-full max-w-md border text-center relative max-h-[90vh] overflow-y-auto ${ui.modalSurface}`}>
@@ -3214,10 +3769,10 @@ export default function App() {
               isDark ? 'bg-amber-500/15 text-amber-300 border-amber-500/35' : 'bg-amber-50 text-amber-700 border-amber-200'
             }`}>
               <span>👑</span>
-              <span>מסלול VIP Pro • בטא חינמית</span>
+              <span>מסלול VIP Pro • רישיון למחשב אחד</span>
             </div>
 
-            <h3 className={`text-2xl font-bold mb-2 ${ui.textPrimary}`}>בקשת גישת בטא ל-VIP</h3>
+            <h3 className={`text-2xl font-bold mb-2 ${ui.textPrimary}`}>בקשת שדרוג למסלול VIP</h3>
             <p className={`mb-5 text-sm leading-relaxed ${ui.textSecondary}`}>
               ריבוי לקוחות ופרויקטים, עריכת שעות ידנית, חלון מיני צף בפינת המסך, שעות נוספות אוטומטיות, מיתוג PDF וייצוא לאקסל.
             </p>
@@ -3261,7 +3816,7 @@ export default function App() {
                 <div className="text-3xl mb-2">🎉</div>
                 <p className={`font-bold text-base mb-1 ${isDark ? 'text-emerald-300' : 'text-emerald-800'}`}>הבקשה שלך התקבלה</p>
                 <p className={`text-xs mb-3 ${ui.textSecondary}`}>
-                  ברגע שייפתח לך VIP, התוכנה תתעדכן אצלך אוטומטית.
+                  ברגע שייפתח לך VIP, התוכנה תתעדכן אוטומטית וגם תראה את תשובת המנהל בלשונית התמיכה.
                 </p>
                 <button
                   onClick={() => setWaitlistJoined(false)}
@@ -3273,7 +3828,7 @@ export default function App() {
             ) : (
               <div className={`border rounded-2xl p-4 mb-5 text-right space-y-3 ${ui.subtleSurface}`}>
                 <span className={`block text-xs font-bold text-center ${ui.textPrimary}`}>
-                  שלח בקשה לפתיחת VIP או הצטרפות לרשימת ההמתנה
+                  שלח בקשה לפתיחת VIP ישירות למנהל המערכת
                 </span>
                 <input
                   type="text"
@@ -3283,11 +3838,12 @@ export default function App() {
                   className={`w-full px-3.5 py-2.5 rounded-xl border text-sm outline-none ${ui.input}`}
                 />
                 <input
-                  type="text"
+                  type="email"
+                  dir="ltr"
                   value={waitlistContact}
                   onChange={(e) => setWaitlistContact(e.target.value)}
-                  placeholder="אימייל או טלפון לעדכון..."
-                  className={`w-full px-3.5 py-2.5 rounded-xl border text-sm outline-none ${ui.input}`}
+                  placeholder="אימייל (חובה)..."
+                  className={`w-full text-right px-3.5 py-2.5 rounded-xl border text-sm outline-none ${ui.input}`}
                 />
                 <textarea
                   value={waitlistMessage}
@@ -3311,25 +3867,18 @@ export default function App() {
                 onClick={() => setShowBetaCodeInput((prev) => !prev)}
                 className={`text-xs transition-colors ${ui.textMuted}`}
               >
-                {showBetaCodeInput ? 'הסתר הזנת קוד גישה ▲' : 'יש לך קוד גישה מוקדמת? ▼'}
+                {showBetaCodeInput ? 'הסתר הזנת קוד הפעלה ▲' : 'יש לך קוד הפעלה (TT-...) או קוד אופליין (TT1...)? ▼'}
               </button>
 
               {showBetaCodeInput && (
-                <div className="mt-3 text-right space-y-2">
-                  <input
-                    type="text"
-                    value={licenseClientInput}
-                    onChange={(e) => setLicenseClientInput(e.target.value)}
-                    placeholder="שם או אימייל (אופציונלי)..."
-                    className={`w-full px-3 py-2 rounded-xl border text-xs outline-none ${ui.input}`}
-                  />
+                <div className="mt-3 text-right space-y-2.5">
                   <div className="flex gap-2">
                     <input
                       type="text"
                       value={licenseInput}
                       onChange={(e) => setLicenseInput(e.target.value)}
-                      placeholder="הזן קוד גישה..."
-                      className={`flex-1 px-3 py-2 rounded-xl border text-xs font-mono uppercase outline-none ${ui.input}`}
+                      placeholder="TT-XXXX-XXXX-XXXX או TT1...."
+                      className={`flex-1 px-3 py-2 rounded-xl border text-xs font-mono outline-none ${ui.input}`}
                       dir="ltr"
                     />
                     <button
@@ -3337,41 +3886,20 @@ export default function App() {
                       disabled={isActivating}
                       className="bg-emerald-600 hover:bg-emerald-500 text-white font-bold px-4 py-2 rounded-xl text-xs transition-all disabled:opacity-50"
                     >
-                      {isActivating ? 'בודק...' : 'הפעל ✔️'}
+                      {isActivating ? 'מאמת...' : 'הפעל ✔️'}
                     </button>
                   </div>
+                  {licenseState.machineHash && (
+                    <div className="flex items-center justify-between text-[11px] opacity-80">
+                      <span className="truncate font-mono" dir="ltr">קוד מחשב: {licenseState.machineHash}</span>
+                      <button type="button" onClick={copyMachineHash} className="underline font-semibold shrink-0 mr-2">
+                        העתק
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
-          </div>
-        </div>
-      )}
-
-      {/* --- מחולל קודי רישיון למנהל (Admin Keygen) --- */}
-      {showKeygenModal && (
-        <div className={`fixed inset-0 flex items-center justify-center z-[95] p-4 print:hidden ${ui.modalBackdrop}`}>
-          <div className={`p-7 rounded-[2rem] w-full max-w-md border text-right ${ui.modalSurface}`}>
-            <h3 className={`text-xl font-bold mb-4 ${isDark ? 'text-emerald-400' : 'text-emerald-700'}`}>🔐 מחולל רישיונות VIP למנהל</h3>
-            <input
-              type="text"
-              value={keygenClientName}
-              onChange={(e) => setKeygenClientName(e.target.value)}
-              placeholder="הקלד אימייל או שם לקוח..."
-              className={`w-full p-3 rounded-xl border mb-4 outline-none text-sm ${ui.input}`}
-            />
-            {keygenClientName.trim() && (
-              <div className={`p-4 rounded-xl text-center mb-4 border ${ui.subtleSurface}`}>
-                <span className={`text-2xl font-mono font-bold select-all ${ui.textPrimary}`}>
-                  {generateLicenseKeyForClient(keygenClientName)}
-                </span>
-              </div>
-            )}
-            <button
-              onClick={() => setShowKeygenModal(false)}
-              className="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-bold py-3 rounded-xl text-sm"
-            >
-              סגור מחולל
-            </button>
           </div>
         </div>
       )}
@@ -3419,25 +3947,26 @@ export default function App() {
         );
       })()}
 
-      {/* --- מודאל אזור אישי --- */}
+      {/* --- מודאל אזור אישי (עיצוב 1.0.6 המקורי + פרופיל מסודר + רישוי 14 יום + תמיכה דו-כיוונית) --- */}
       {showPersonalAreaModal && (
         <div className={`fixed inset-0 flex items-center justify-center z-[90] p-4 print:hidden ${ui.modalBackdrop}`}>
           <div className={`rounded-[2rem] w-full max-w-xl border text-right max-h-[88vh] flex flex-col overflow-hidden ${ui.modalSurface}`}>
+            {/* כותרת — מציגה תמיד את userDisplayName המעודכן + המייל שלו */}
             <div className={`px-7 pt-6 pb-5 border-b flex items-center justify-between gap-4 ${ui.divider}`}>
-              <div className="flex items-center gap-3.5">
-                <div className={`w-11 h-11 rounded-2xl flex items-center justify-center text-xl border ${
+              <div className="flex items-center gap-3.5 min-w-0">
+                <div className={`w-11 h-11 rounded-2xl flex items-center justify-center text-xl border shrink-0 ${
                   isVip
                     ? isDark ? 'bg-amber-500/15 border-amber-500/35 text-amber-300' : 'bg-amber-50 border-amber-200 text-amber-700'
                     : isDark ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300' : 'bg-emerald-50 border-emerald-200 text-emerald-700'
                 }`}>
                   {isVip ? '👑' : '👤'}
                 </div>
-                <div>
-                  <div className="flex items-center gap-2">
-                    <h3 className={`text-lg font-bold leading-tight ${ui.textPrimary}`}>
-                      {vipOwnerName || userDisplayName || 'האזור האישי שלי'}
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h3 className={`text-lg font-bold leading-tight truncate ${ui.textPrimary}`}>
+                      {displayNameForHeader}
                     </h3>
-                    <span className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full ${
+                    <span className={`text-[11px] font-bold px-2.5 py-0.5 rounded-full shrink-0 ${
                       isVip
                         ? isDark ? 'bg-amber-500/20 text-amber-300' : 'bg-amber-100 text-amber-800'
                         : isDark ? 'bg-white/10 text-slate-300' : 'bg-slate-100 text-slate-600'
@@ -3445,20 +3974,21 @@ export default function App() {
                       {isVip ? 'VIP Pro' : 'חינמי'}
                     </span>
                   </div>
-                  <p className={`text-xs mt-0.5 ${ui.textMuted}`}>
-                    ניהול מנוי, פרטי חשבון והודעות מערכת
+                  <p className={`text-xs mt-0.5 truncate ${ui.textMuted}`}>
+                    {userEmail ? `${userEmail}${userPhone ? ` • ${userPhone}` : ''}` : 'ניהול מנוי, פרטי חשבון ותמיכה'}
                   </p>
                 </div>
               </div>
               <button
                 onClick={() => setShowPersonalAreaModal(false)}
-                className={`w-8 h-8 rounded-full flex items-center justify-center text-sm transition-colors ${ui.ghostBtn}`}
+                className={`w-8 h-8 rounded-full flex items-center justify-center text-sm transition-colors shrink-0 ${ui.ghostBtn}`}
                 title="סגור"
               >
                 ✕
               </button>
             </div>
 
+            {/* 3 לשוניות */}
             <div className="px-7 pt-5">
               <div className={`grid grid-cols-3 gap-1 p-1 rounded-xl border ${ui.segmentWrap}`}>
                 <button
@@ -3467,7 +3997,7 @@ export default function App() {
                     personalAreaTab === 'overview' ? ui.segmentActive : ui.segmentIdle
                   }`}
                 >
-                  חשבון ומנוי
+                  פרופיל ומנוי
                 </button>
                 <button
                   onClick={() => setPersonalAreaTab('plan')}
@@ -3483,114 +4013,230 @@ export default function App() {
                     personalAreaTab === 'messages' ? ui.segmentActive : ui.segmentIdle
                   }`}
                 >
-                  <span>הודעות</span>
-                  {allUserAdminMessages.length > 0 && (
+                  <span>תמיכה והודעות</span>
+                  {(unreadRepliesCount > 0 || allUserAdminMessages.length > 0) && (
                     <span className={`text-[10px] px-1.5 py-0.2 rounded-full ${
-                      isDark ? 'bg-blue-500/25 text-blue-300' : 'bg-blue-100 text-blue-700'
+                      unreadRepliesCount > 0
+                        ? 'bg-rose-500 text-white'
+                        : isDark ? 'bg-blue-500/25 text-blue-300' : 'bg-blue-100 text-blue-700'
                     }`}>
-                      {allUserAdminMessages.length}
+                      {unreadRepliesCount > 0 ? unreadRepliesCount : allUserAdminMessages.length}
                     </span>
                   )}
                 </button>
               </div>
             </div>
 
-            <div className="flex-1 overflow-y-auto px-7 py-6 space-y-6">
+            <div className="flex-1 overflow-y-auto px-7 py-6 space-y-5">
+              {/* לשונית 1: פרופיל, סטטוס מנוי, אופליין וקוד הפעלה */}
               {personalAreaTab === 'overview' && (
                 <>
-                  <div className={`p-5 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${
+                  {/* כרטיס 1: מסלול ומצב אופליין + קוד הפעלה */}
+                  <div className={`p-5 rounded-2xl border space-y-4 ${
                     isVip
                       ? isDark ? 'bg-amber-500/10 border-amber-500/30' : 'bg-amber-50/70 border-amber-200'
                       : ui.subtleSurface
                   }`}>
-                    <div>
-                      <span className={`text-xs font-medium block ${ui.textMuted}`}>סטטוס מנוי</span>
-                      <h4 className={`text-lg font-bold mt-0.5 ${isVip ? (isDark ? 'text-amber-300' : 'text-amber-800') : ui.textPrimary}`}>
-                        {isVip ? '👑 מנוי VIP Pro פעיל' : 'גרסה חינמית (פתוחה לתמיד)'}
-                      </h4>
-                      <span className={`text-xs block mt-1 ${ui.textSecondary}`}>
-                        {isVip
-                          ? vipExpiresAt
-                            ? `בתוקף עד ${new Date(vipExpiresAt).toLocaleDateString('he-IL')}`
-                            : 'גישה מלאה ללא הגבלת זמן'
-                          : waitlistJoined
-                          ? '⏳ בקשת גישת הבטא שלך נשלחה וממתינה לאישור המנהל'
-                          : 'בקש גישת בטא כדי לפתוח ריבוי לקוחות, אקסל וחלון מיני צף'}
-                      </span>
-                    </div>
-
-                    {!isVip ? (
-                      <button
-                        onClick={() => {
-                          setShowPersonalAreaModal(false);
-                          autoCopyUserId(false);
-                          setShowVipPromoModal(true);
-                        }}
-                        className="bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold py-2.5 px-4 rounded-xl text-xs transition-all shadow-sm whitespace-nowrap"
-                      >
-                        {waitlistJoined ? '🔄 בדוק אישור בטא' : '👑 בקש גישת בטא'}
-                      </button>
-                    ) : (
-                      <span className={`text-xs font-bold px-3 py-1.5 rounded-full whitespace-nowrap self-start sm:self-center ${
-                        isDark ? 'bg-emerald-500/20 text-emerald-300' : 'bg-emerald-100 text-emerald-800'
-                      }`}>
-                        ✓ פעיל ומאומת
-                      </span>
-                    )}
-                  </div>
-
-                  <div className={`rounded-2xl border divide-y overflow-hidden ${ui.subtleSurface} ${isDark ? 'divide-white/10' : 'divide-slate-200/80'}`}>
-                    <div className="p-4 space-y-2">
-                      <label className={`block text-xs font-semibold ${ui.textMuted}`}>שם תצוגה בחשבון</label>
-                      <div className="flex gap-2">
-                        <input
-                          type="text"
-                          value={userDisplayName}
-                          onChange={(e) => setUserDisplayName(e.target.value)}
-                          placeholder="הזן שם מלא או אימייל..."
-                          className={`flex-1 px-3.5 py-2 rounded-xl border text-sm outline-none ${ui.input}`}
-                        />
-                        <button
-                          onClick={() => {
-                            if (userDisplayName.trim()) {
-                              localStorage.removeItem('tt_name_cleared');
-                            }
-                            syncWithServer(true);
-                            showToast('הפרטים נשמרו וסונכרנו ✔️', 'success');
-                          }}
-                          disabled={isSyncingServer}
-                          className="bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap disabled:opacity-50"
-                        >
-                          שמור
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="p-4 flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
                       <div>
-                        <span className={`block text-xs font-semibold ${ui.textMuted}`}>מזהה התקנה אישי</span>
-                        <div className="flex items-center gap-2 mt-0.5">
-                          <span className={`font-mono text-sm font-bold select-all ${ui.textPrimary}`} dir="ltr">{appUserId}</span>
-                          <span className={`text-[11px] font-medium ${isDark ? 'text-emerald-400' : 'text-emerald-600'}`}>
-                            {idAutoCopied ? '• הועתק אוטומטית' : '• מצורף אוטומטית'}
-                          </span>
+                        <span className={`text-xs font-medium block ${ui.textMuted}`}>סטטוס מנוי</span>
+                        <h4 className={`text-lg font-bold mt-0.5 ${isVip ? (isDark ? 'text-amber-300' : 'text-amber-800') : ui.textPrimary}`}>
+                          {isVip ? '👑 מנוי VIP Pro פעיל' : 'גרסה חינמית (פתוחה לתמיד)'}
+                        </h4>
+                        <div className={`text-xs space-y-0.5 mt-1 ${ui.textSecondary}`}>
+                          {isVip ? (
+                            <>
+                              <div>
+                                {licenseState.expiresAt
+                                  ? `בתוקף עד ${new Date(licenseState.expiresAt).toLocaleDateString('he-IL')}`
+                                  : 'גישה מלאה ללא הגבלת זמן'}
+                              </div>
+                              {licenseState.ownerName &&
+                                licenseState.ownerName.trim() !== userDisplayName.trim() && (
+                                  <div className={ui.textMuted}>
+                                    רישיון רשום על שם: {licenseState.ownerName}
+                                  </div>
+                                )}
+                              <div className="pt-0.5 font-semibold">
+                                {licenseState.offlineStatus === 'permanent_offline' ? (
+                                  <span className={isDark ? 'text-emerald-400' : 'text-emerald-700'}>
+                                    🛡️ רישיון אופליין קבוע מאומת למחשב זה
+                                  </span>
+                                ) : licenseState.offlineStatus === 'online' ? (
+                                  <span className={isDark ? 'text-emerald-400' : 'text-emerald-700'}>
+                                    ● מאומת ומסונכרן (כולל 14 ימי אופליין)
+                                  </span>
+                                ) : (
+                                  <span className={isDark ? 'text-amber-300' : 'text-amber-700'}>
+                                    ⏳ מצב אופליין — נותרו {licenseState.offlineDaysLeft ?? 0} ימים לאימות הבא
+                                  </span>
+                                )}
+                              </div>
+                            </>
+                          ) : (
+                            <div>
+                              {waitlistJoined
+                                ? '⏳ בקשת ה-VIP שלך נשלחה וממתינה לאישור המנהל'
+                                : 'בקש שדרוג כדי לפתוח ריבוי לקוחות, אקסל וחלון מיני צף'}
+                            </div>
+                          )}
                         </div>
-                        {lastServerSyncTime && (
-                          <span className={`block text-[11px] mt-0.5 ${ui.textMuted}`}>
-                            סונכרן לאחרונה בשעה {lastServerSyncTime}
+                      </div>
+
+                      <div className="flex flex-wrap gap-2 shrink-0">
+                        {!isVip ? (
+                          <button
+                            onClick={() => {
+                              setTicketCategory('vip_request');
+                              setPersonalAreaTab('messages');
+                            }}
+                            className="bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold py-2 px-4 rounded-xl text-xs transition-all shadow-sm whitespace-nowrap"
+                          >
+                            👑 בקש שדרוג VIP
+                          </button>
+                        ) : (
+                          <span className={`text-xs font-bold px-3 py-1.5 rounded-full whitespace-nowrap ${
+                            isDark ? 'bg-emerald-500/20 text-emerald-300' : 'bg-emerald-100 text-emerald-800'
+                          }`}>
+                            ✓ פעיל ומאומת
                           </span>
                         )}
                       </div>
-                      <button
-                        onClick={() => syncWithServer(true)}
-                        disabled={isSyncingServer}
-                        className={`px-3.5 py-2 rounded-xl border text-xs font-semibold transition-all disabled:opacity-50 ${ui.ghostBtn}`}
-                      >
-                        {isSyncingServer ? 'מסנכרן...' : '🔄 סנכרן עכשיו'}
-                      </button>
+                    </div>
+
+                    {/* שורת הפעלת קוד רישיון (מקוון TT-... או אופליין חתום TT1...) */}
+                    <div className={`pt-3 border-t space-y-2 ${ui.divider}`}>
+                      <span className={`block text-[11px] font-semibold ${ui.textMuted}`}>
+                        הפעלת קוד רישיון (TT-...) או קוד אופליין למחשב חסום (TT1....):
+                      </span>
+                      <div className="flex gap-2">
+                        <input
+                          type="text"
+                          dir="ltr"
+                          value={licenseInput}
+                          onChange={(e) => setLicenseInput(e.target.value)}
+                          placeholder="הדבק קוד הפעלה..."
+                          className={`flex-1 px-3 py-2 rounded-xl border text-xs font-mono outline-none ${ui.input}`}
+                        />
+                        <button
+                          type="button"
+                          onClick={handleActivateLicense}
+                          disabled={isActivating}
+                          className="bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap disabled:opacity-50"
+                        >
+                          {isActivating ? 'מאמת...' : 'הפעל קוד'}
+                        </button>
+                      </div>
                     </div>
                   </div>
 
+                  {/* כרטיס 2: פרטי פרופיל מסודרים (שם, מייל חובה, טלפון אופציונלי) ומזהים */}
+                  <div className={`rounded-2xl border divide-y overflow-hidden ${ui.subtleSurface} ${isDark ? 'divide-white/10' : 'divide-slate-200/80'}`}>
+                    <form onSubmit={handleSaveProfile} className="p-4 space-y-3">
+                      <div className="flex items-center justify-between">
+                        <span className={`text-xs font-bold ${ui.textPrimary}`}>פרטים אישיים בחשבון</span>
+                        <span className={`text-[11px] ${ui.textMuted}`}>מסונכרן מול המנהל</span>
+                      </div>
+
+                      <div className="grid sm:grid-cols-2 gap-2.5">
+                        <div>
+                          <label className={`block text-[11px] font-semibold mb-1 ${ui.textMuted}`}>שם תצוגה *</label>
+                          <input
+                            type="text"
+                            required
+                            value={profileNameDraft}
+                            onChange={(e) => setProfileNameDraft(e.target.value)}
+                            placeholder="שם מלא / עסק"
+                            className={`w-full px-3 py-2 rounded-xl border text-xs outline-none ${ui.input}`}
+                          />
+                        </div>
+                        <div>
+                          <label className={`block text-[11px] font-semibold mb-1 ${ui.textMuted}`}>אימייל (חובה) *</label>
+                          <input
+                            type="email"
+                            required
+                            dir="ltr"
+                            value={profileEmailDraft}
+                            onChange={(e) => setProfileEmailDraft(e.target.value)}
+                            placeholder="name@gmail.com"
+                            className={`w-full text-right px-3 py-2 rounded-xl border text-xs outline-none ${ui.input}`}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="flex flex-col sm:flex-row gap-2.5 items-stretch sm:items-end">
+                        <div className="flex-1">
+                          <label className={`block text-[11px] font-semibold mb-1 ${ui.textMuted}`}>טלפון (אופציונלי)</label>
+                          <input
+                            type="tel"
+                            dir="ltr"
+                            value={profilePhoneDraft}
+                            onChange={(e) => setProfilePhoneDraft(e.target.value)}
+                            placeholder="050-0000000"
+                            className={`w-full text-right px-3 py-2 rounded-xl border text-xs outline-none ${ui.input}`}
+                          />
+                        </div>
+                        <button
+                          type="submit"
+                          disabled={isSyncingServer}
+                          className="bg-emerald-600 hover:bg-emerald-500 text-white px-5 py-2 rounded-xl text-xs font-bold transition-all whitespace-nowrap disabled:opacity-50"
+                        >
+                          {isSyncingServer ? 'שומר...' : 'שמור פרטים ✔️'}
+                        </button>
+                      </div>
+
+                      {profileErrorMsg && (
+                        <div className="text-xs font-semibold text-rose-500">⚠️ {profileErrorMsg}</div>
+                      )}
+                    </form>
+
+                    {/* מזהי התקנה ומחשב */}
+                    <div className="p-4 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div>
+                          <span className={`block text-[11px] font-semibold ${ui.textMuted}`}>מזהה התקנה אישי</span>
+                          <div className="flex items-center gap-2 mt-0.5">
+                            <span className={`font-mono text-sm font-bold select-all ${ui.textPrimary}`} dir="ltr">{appUserId}</span>
+                            <span className={`text-[11px] font-medium ${isDark ? 'text-emerald-400' : 'text-emerald-600'}`}>
+                              {idAutoCopied ? '• הועתק' : '• מצורף אוטומטית'}
+                            </span>
+                          </div>
+                          {lastServerSyncTime && (
+                            <span className={`block text-[11px] mt-0.5 ${ui.textMuted}`}>
+                              סונכרן לאחרונה בשעה {lastServerSyncTime}
+                            </span>
+                          )}
+                        </div>
+                        <button
+                          onClick={() => syncWithServer(true)}
+                          disabled={isSyncingServer}
+                          className={`px-3.5 py-2 rounded-xl border text-xs font-semibold transition-all disabled:opacity-50 ${ui.ghostBtn}`}
+                        >
+                          {isSyncingServer ? 'מסנכרן...' : '🔄 סנכרן עכשיו'}
+                        </button>
+                      </div>
+
+                      {licenseState.machineHash && (
+                        <div className={`pt-2.5 border-t flex items-center justify-between gap-2 ${ui.divider}`}>
+                          <div className="min-w-0">
+                            <span className={`block text-[11px] ${ui.textMuted}`}>קוד מחשב קבוע (לרישיון אופליין / נתיב)</span>
+                            <span className={`font-mono text-xs font-semibold truncate block ${ui.textSecondary}`} dir="ltr">
+                              {licenseState.machineHash}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={copyMachineHash}
+                            className={`px-3 py-1.5 rounded-lg border text-xs font-semibold shrink-0 ${ui.ghostBtn}`}
+                          >
+                            📋 העתק
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* סטטיסטיקת חשבון וגרסה */}
                   <div className={`flex flex-wrap items-center justify-between gap-2 px-1 text-xs ${ui.textMuted}`}>
                     <span>משמרות פעילות: <strong className={ui.textPrimary}>{sessions.filter((s) => !s.isArchived).length}</strong></span>
                     <span>•</span>
@@ -3603,6 +4249,7 @@ export default function App() {
                 </>
               )}
 
+              {/* לשונית 2: יכולות המסלול (עיצוב 1.0.6 המקורי) */}
               {personalAreaTab === 'plan' && (
                 <div className="space-y-4">
                   <div className={`rounded-2xl border divide-y overflow-hidden ${ui.subtleSurface} ${isDark ? 'divide-white/10' : 'divide-slate-200/80'}`}>
@@ -3619,10 +4266,7 @@ export default function App() {
                     ].map((feat, idx) => {
                       const unlocked = !feat.vipOnly || isVip;
                       return (
-                        <div
-                          key={idx}
-                          className="px-4 py-3 flex items-center justify-between gap-3"
-                        >
+                        <div key={idx} className="px-4 py-3 flex items-center justify-between gap-3">
                           <div className={`flex items-center gap-2.5 text-sm ${unlocked ? ui.textPrimary : ui.textMuted}`}>
                             <span className={`text-xs font-bold ${unlocked ? (isDark ? 'text-emerald-400' : 'text-emerald-600') : ''}`}>
                               {unlocked ? '✓' : '🔒'}
@@ -3653,9 +4297,8 @@ export default function App() {
                   {!isVip && (
                     <button
                       onClick={() => {
-                        setShowPersonalAreaModal(false);
-                        autoCopyUserId(false);
-                        setShowVipPromoModal(true);
+                        setTicketCategory('vip_request');
+                        setPersonalAreaTab('messages');
                       }}
                       className="w-full bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold py-3 rounded-xl text-sm shadow-sm transition-all"
                     >
@@ -3665,37 +4308,118 @@ export default function App() {
                 </div>
               )}
 
+              {/* לשונית 3: תמיכה דו-כיוונית והודעות מהמערכת */}
               {personalAreaTab === 'messages' && (
-                <div className="space-y-4">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className={`text-xs font-semibold ${ui.textMuted}`}>הודעות ועדכונים ממנהל המערכת</span>
-                    <button
-                      onClick={() => {
-                        setShowPersonalAreaModal(false);
-                        setWaitlistJoined(false);
-                        autoCopyUserId(false);
-                        setShowVipPromoModal(true);
-                      }}
-                      className={`px-3 py-1.5 rounded-xl border text-xs font-bold transition-all ${ui.ghostBtn}`}
-                    >
-                      ✉️ פנייה למנהל
-                    </button>
+                <div className="space-y-5">
+                  {/* טופס יצירת קשר מסודר מול המנהל */}
+                  <form onSubmit={handleSendSupportTicket} className={`p-4 rounded-2xl border space-y-3 ${ui.subtleSurface}`}>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className={`text-xs font-bold ${ui.textPrimary}`}>📩 פנייה ישירה למנהל המערכת</span>
+                      <a
+                        href={directSupportMailto}
+                        className={`text-[11px] font-semibold underline ${isDark ? 'text-emerald-400' : 'text-emerald-700'}`}
+                      >
+                        ✉️ שליחת מייל גיבוי
+                      </a>
+                    </div>
+
+                    <div className="grid sm:grid-cols-2 gap-2.5">
+                      <select
+                        value={ticketCategory}
+                        onChange={(e) => setTicketCategory(e.target.value as SupportTicket['category'])}
+                        className={`px-3 py-2 rounded-xl border text-xs font-semibold outline-none ${ui.input}`}
+                      >
+                        <option value="vip_request" className={isDark ? 'bg-slate-900' : 'bg-white'}>👑 בקשת שדרוג / הארכת VIP</option>
+                        <option value="bug" className={isDark ? 'bg-slate-900' : 'bg-white'}>🐞 דיווח על תקלה</option>
+                        <option value="question" className={isDark ? 'bg-slate-900' : 'bg-white'}>❓ שאלה / העברת מחשב</option>
+                        <option value="suggestion" className={isDark ? 'bg-slate-900' : 'bg-white'}>💡 הצעת שיפור</option>
+                      </select>
+                      <div className={`text-[11px] flex items-center truncate ${ui.textMuted}`}>
+                        מצורף אוטומטית: {userEmail || appUserId} • v{APP_CLIENT_VERSION}
+                      </div>
+                    </div>
+
+                    <textarea
+                      rows={3}
+                      value={ticketMessage}
+                      onChange={(e) => setTicketMessage(e.target.value)}
+                      placeholder="כתוב כאן את פנייתך — תשובת המנהל תופיע ישירות כאן..."
+                      className={`w-full px-3.5 py-2.5 rounded-xl border text-xs outline-none resize-none ${ui.input}`}
+                    />
+
+                    <div className="flex justify-end">
+                      <button
+                        type="submit"
+                        disabled={isSendingTicket}
+                        className="bg-emerald-600 hover:bg-emerald-500 text-white px-5 py-2 rounded-xl text-xs font-bold transition-all disabled:opacity-50"
+                      >
+                        {isSendingTicket ? 'שולח...' : 'שלח פנייה 🚀'}
+                      </button>
+                    </div>
+                  </form>
+
+                  {/* הפניות שלי ותשובות המנהל */}
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between">
+                      <span className={`text-xs font-bold ${ui.textSecondary}`}>הפניות שלי ותשובות המנהל ({supportTickets.length})</span>
+                      <button
+                        type="button"
+                        onClick={fetchSupportTickets}
+                        className={`text-[11px] font-semibold underline ${ui.textMuted}`}
+                      >
+                        🔄 רענן
+                      </button>
+                    </div>
+
+                    {supportTickets.length === 0 ? (
+                      <div className={`border rounded-2xl p-6 text-center text-xs ${ui.subtleSurface} ${ui.textMuted}`}>
+                        עדיין לא שלחת פניות. כל פנייה שתשלח ותשובת המנהל יופיעו כאן.
+                      </div>
+                    ) : (
+                      supportTickets.map((t) => (
+                        <div key={t.id} className={`p-4 rounded-2xl border space-y-2 ${ui.subtleSurface}`}>
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <span className={`font-bold ${ui.textPrimary}`}>
+                              {TICKET_CATEGORY_LABELS[t.category] || t.category}
+                            </span>
+                            <div className="flex items-center gap-2">
+                              <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                                t.status === 'resolved'
+                                  ? isDark ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                  : isDark ? 'bg-amber-500/15 text-amber-300 border-amber-500/30' : 'bg-amber-50 text-amber-700 border-amber-200'
+                              }`}>
+                                {TICKET_STATUS_LABELS[t.status] || t.status}
+                              </span>
+                              <span className={`text-[10px] ${ui.textMuted}`}>
+                                {new Date(t.created_at).toLocaleDateString('he-IL')}
+                              </span>
+                            </div>
+                          </div>
+                          <p className={`text-xs whitespace-pre-line leading-relaxed ${ui.textSecondary}`}>{t.message}</p>
+                          {t.admin_reply && (
+                            <div className={`p-3 rounded-xl border text-xs space-y-1 ${
+                              isDark ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200' : 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                            }`}>
+                              <div className="font-bold">
+                                💬 תשובת המנהל {t.replied_at ? `(${new Date(t.replied_at).toLocaleDateString('he-IL')})` : ''}:
+                              </div>
+                              <p className="whitespace-pre-line">{t.admin_reply}</p>
+                            </div>
+                          )}
+                        </div>
+                      ))
+                    )}
                   </div>
 
-                  {allUserAdminMessages.length === 0 ? (
-                    <div className={`border rounded-2xl p-10 text-center text-sm ${ui.subtleSurface} ${ui.textMuted}`}>
-                      אין הודעות חדשות כרגע.
-                    </div>
-                  ) : (
-                    <div className="space-y-2.5">
+                  {/* הודעות מערכת כלליות ממנהל המערכת */}
+                  {allUserAdminMessages.length > 0 && (
+                    <div className={`space-y-2.5 pt-3 border-t ${ui.divider}`}>
+                      <span className={`block text-xs font-bold ${ui.textSecondary}`}>📢 הודעות מערכת ({allUserAdminMessages.length})</span>
                       {allUserAdminMessages.map((msg) => {
                         const isVipStyle = msg.style === 'vip';
                         const isWarningStyle = msg.style === 'warning';
                         return (
-                          <div
-                            key={msg.id}
-                            className={`p-4 rounded-2xl border space-y-1.5 ${ui.subtleSurface}`}
-                          >
+                          <div key={msg.id} className={`p-4 rounded-2xl border space-y-1.5 ${ui.subtleSurface}`}>
                             <div className="flex items-center justify-between gap-2">
                               <span className={`font-bold text-sm ${ui.textPrimary}`}>
                                 {isVipStyle ? '👑 ' : isWarningStyle ? '⚠️ ' : '📢 '}
@@ -3791,7 +4515,7 @@ export default function App() {
               <div className="p-3.5">
                 <h4 className={`text-xs font-bold mb-1 ${ui.textPrimary}`}>3. פרטיות ושקיפות מלאה</h4>
                 <p className={`text-xs leading-relaxed ${ui.textMuted}`}>
-                  כל המשמרות, הסכומים וההערות שלך נשמרים מקומית על המחשב שלך בלבד. אל השרת מסונכרנים רק מזהה ההתקנה וסטטוס המנוי לצורך עדכונים ופתיחת VIP.
+                  כל המשמרות, הסכומים וההערות שלך נשמרים מקומית על המחשב שלך בלבד. אל השרת מסונכרנים רק מזהה ההתקנה, הפרופיל (שם ומייל), סטטוס המנוי ופניות התמיכה שלך.
                 </p>
               </div>
               <div className="p-3.5">

@@ -1,6 +1,10 @@
-import { app, BrowserWindow, ipcMain, powerMonitor, screen, shell } from 'electron'
+import { app, BrowserWindow, ipcMain, net, powerMonitor, safeStorage, screen, shell } from 'electron'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
+import fs from 'node:fs'
+import os from 'node:os'
+import crypto from 'node:crypto'
+import { execSync } from 'node:child_process'
 import { autoUpdater } from 'electron-updater'
 
 interface WindowBounds {
@@ -10,9 +14,47 @@ interface WindowBounds {
   height: number
 }
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url))
+interface LicenseTokenPayload {
+  uid: string
+  mh: string
+  plan: string
+  owner?: string
+  mode: 'online' | 'offline_permanent'
+  iat: string
+  exp: string | null
+  off: string | null
+}
 
-// The built directory structure
+interface LicenseVault {
+  token: string | null
+  maxSeenTimestamp: number
+  lastServerSyncAt: number | null
+  lastServerStatus: 'online' | 'offline' | 'blocked'
+}
+
+interface EvaluatedLicenseState {
+  machineHash: string
+  isVip: boolean
+  plan: string
+  ownerName: string
+  mode: 'none' | 'online' | 'offline_permanent'
+  expiresAt: string | null
+  offlineUntil: string | null
+  offlineDaysLeft: number | null
+  offlineStatus: 'online' | 'subtle' | 'urgent' | 'expired' | 'permanent_offline' | 'clock_tampered'
+  lastServerSyncAt: number | null
+  hasStoredToken: boolean
+  lockReason: string | null
+}
+
+const SUPABASE_URL = 'https://lmgpqavzkvlnixgiokzy.supabase.co'
+const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImxtZ3BxYXZ6a3Zsbml4Z2lva3p5Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTUzNzI2MzgsImV4cCI6MjExMDk0ODYzOH0.TxGaatk7tYUyar0l5ODoyIAUHCxrGz4r_2sLuNxJ-m4'
+const LICENSE_SYNC_URL = `${SUPABASE_URL}/functions/v1/license-sync`
+const LICENSE_PUBLIC_KEY_B64 = 'MCowBQYDK2VwAyEAppEO/4uvJcyMsBYbE5rHmtnuIgLJMJpbOeClYyAjHsM='
+const CLOCK_ROLLBACK_TOLERANCE_MS = 24 * 60 * 60 * 1000
+const DAY_MS = 24 * 60 * 60 * 1000
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const APP_ROOT = path.join(__dirname, '..')
 process.env.APP_ROOT = APP_ROOT
 
@@ -27,7 +69,337 @@ let win: BrowserWindow | null = null
 let savedNormalBounds: WindowBounds | null = null
 let wasMaximizedBeforeMini = false
 let isMiniWindowActive = false
+let cachedMachineHash: string | null = null
 
+// =========================================================================
+// 1. מנוע זיהוי חומרה יציב (MachineGuid) + אימות חתימת Ed25519 + כספת מוצפנת
+// =========================================================================
+function getMachineHash(): string {
+  if (cachedMachineHash) return cachedMachineHash
+
+  let rawId = ''
+  if (process.platform === 'win32') {
+    try {
+      const out = execSync(
+        'reg query "HKLM\\SOFTWARE\\Microsoft\\Cryptography" /v MachineGuid',
+        { encoding: 'utf8', windowsHide: true, timeout: 3000 }
+      )
+      const match = out.match(/MachineGuid\s+REG_SZ\s+([a-zA-Z0-9-]+)/i)
+      if (match && match[1]) {
+        rawId = match[1].trim().toLowerCase()
+      }
+    } catch {
+      // Fallback דטרמיניסטי במידה שסביבה נעולה חוסמת קריאת Registry
+    }
+  }
+
+  if (!rawId) {
+    const cpuModel = os.cpus()?.[0]?.model || 'cpu'
+    let username = 'user'
+    try {
+      username = os.userInfo().username
+    } catch {
+      // ignore
+    }
+    rawId = `fallback:${os.hostname()}:${cpuModel}:${username}:${os.arch()}:${os.platform()}`
+  }
+
+  cachedMachineHash = crypto
+    .createHash('sha256')
+    .update(`TT-HW-V1::${rawId}`)
+    .digest('hex')
+    .slice(0, 32)
+    .toUpperCase()
+
+  return cachedMachineHash
+}
+
+function getVaultFilePath(): string {
+  return path.join(app.getPath('userData'), 'license-vault.dat')
+}
+
+function readLicenseVault(): LicenseVault {
+  const defaultVault: LicenseVault = {
+    token: null,
+    maxSeenTimestamp: Date.now(),
+    lastServerSyncAt: null,
+    lastServerStatus: 'offline',
+  }
+
+  try {
+    const filePath = getVaultFilePath()
+    if (!fs.existsSync(filePath)) return defaultVault
+
+    const raw = fs.readFileSync(filePath)
+    let jsonText = ''
+
+    if (safeStorage.isEncryptionAvailable()) {
+      jsonText = safeStorage.decryptString(raw)
+    } else {
+      jsonText = Buffer.from(raw.toString('utf8'), 'base64').toString('utf8')
+    }
+
+    const parsed = JSON.parse(jsonText) as Partial<LicenseVault>
+    return {
+      token: typeof parsed.token === 'string' && parsed.token.trim() ? parsed.token.trim() : null,
+      maxSeenTimestamp: typeof parsed.maxSeenTimestamp === 'number' && parsed.maxSeenTimestamp > 0
+        ? parsed.maxSeenTimestamp
+        : Date.now(),
+      lastServerSyncAt: typeof parsed.lastServerSyncAt === 'number' ? parsed.lastServerSyncAt : null,
+      lastServerStatus:
+        parsed.lastServerStatus === 'online' || parsed.lastServerStatus === 'blocked'
+          ? parsed.lastServerStatus
+          : 'offline',
+    }
+  } catch {
+    // אם הקובץ הועתק ממחשב אחר (DPAPI לא יפענח) או הושחת — מתייחסים כאל ריק
+    return defaultVault
+  }
+}
+
+function writeLicenseVault(vault: LicenseVault): void {
+  try {
+    const filePath = getVaultFilePath()
+    const jsonText = JSON.stringify(vault)
+    if (safeStorage.isEncryptionAvailable()) {
+      const encrypted = safeStorage.encryptString(jsonText)
+      fs.writeFileSync(filePath, encrypted)
+    } else {
+      fs.writeFileSync(filePath, Buffer.from(jsonText, 'utf8').toString('base64'), 'utf8')
+    }
+  } catch (err) {
+    console.error('Failed to persist license vault:', err)
+  }
+}
+
+function clearLicenseVaultFile(): void {
+  try {
+    const filePath = getVaultFilePath()
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath)
+    }
+  } catch (err) {
+    console.error('Failed to clear license vault:', err)
+  }
+}
+
+function verifySignedToken(token: string): LicenseTokenPayload | null {
+  try {
+    const parts = token.trim().split('.')
+    if (parts.length !== 3 || parts[0] !== 'TT1') return null
+
+    const [, payloadB64, sigB64] = parts
+    const publicKey = crypto.createPublicKey({
+      key: Buffer.from(LICENSE_PUBLIC_KEY_B64, 'base64'),
+      format: 'der',
+      type: 'spki',
+    })
+
+    const isValidSig = crypto.verify(
+      null,
+      Buffer.from(payloadB64, 'utf8'),
+      publicKey,
+      Buffer.from(sigB64, 'base64url')
+    )
+    if (!isValidSig) return null
+
+    const payloadJson = Buffer.from(payloadB64, 'base64url').toString('utf8')
+    const parsed = JSON.parse(payloadJson) as LicenseTokenPayload
+    if (!parsed || typeof parsed.mh !== 'string' || typeof parsed.uid !== 'string') {
+      return null
+    }
+    return parsed
+  } catch {
+    return null
+  }
+}
+
+function evaluateLicenseState(vault: LicenseVault, machineHash: string): EvaluatedLicenseState {
+  const now = Date.now()
+  const baseState: EvaluatedLicenseState = {
+    machineHash,
+    isVip: false,
+    plan: 'free',
+    ownerName: '',
+    mode: 'none',
+    expiresAt: null,
+    offlineUntil: null,
+    offlineDaysLeft: null,
+    offlineStatus: 'online',
+    lastServerSyncAt: vault.lastServerSyncAt,
+    hasStoredToken: Boolean(vault.token),
+    lockReason: null,
+  }
+
+  // בדיקת הזזת שעון אחורה במחשב (מעל 24 שעות אחורה מהזמן האחרון שנראה)
+  const isClockRolledBack =
+    vault.maxSeenTimestamp > 0 && now < vault.maxSeenTimestamp - CLOCK_ROLLBACK_TOLERANCE_MS
+
+  if (!vault.token) {
+    return baseState
+  }
+
+  const payload = verifySignedToken(vault.token)
+  if (!payload) {
+    return {
+      ...baseState,
+      lockReason: 'חתימת הרישיון אינה תקינה. נדרש סנכרון מול השרת.',
+    }
+  }
+
+  if (payload.mh.trim().toUpperCase() !== machineHash.trim().toUpperCase()) {
+    return {
+      ...baseState,
+      lockReason: 'רישיון זה משויך למחשב אחר ואינו פעיל במחשב זה.',
+    }
+  }
+
+  if (isClockRolledBack && vault.lastServerStatus !== 'online') {
+    return {
+      ...baseState,
+      ownerName: payload.owner || '',
+      mode: payload.mode,
+      expiresAt: payload.exp,
+      offlineUntil: payload.off,
+      offlineStatus: 'clock_tampered',
+      lockReason: 'זוהתה אי-התאמה בשעון המחשב. יש לכוון את השעון ולהתחבר לאינטרנט לאימות המנוי.',
+    }
+  }
+
+  const effectiveNow = Math.max(now, vault.maxSeenTimestamp)
+
+  if (payload.exp) {
+    const expMs = Date.parse(payload.exp)
+    if (!isNaN(expMs) && effectiveNow > expMs) {
+      return {
+        ...baseState,
+        ownerName: payload.owner || '',
+        mode: payload.mode,
+        expiresAt: payload.exp,
+        lockReason: 'תוקף מנוי ה-VIP הסתיים.',
+      }
+    }
+  }
+
+  // רישיון אופליין קבוע (למשתמשי נתיב / מחשבים חסומים) — נעול למחשב זה ופטור מבדיקת 14 יום
+  if (payload.mode === 'offline_permanent') {
+    return {
+      ...baseState,
+      isVip: true,
+      plan: payload.plan || 'vip_pro',
+      ownerName: payload.owner || '',
+      mode: 'offline_permanent',
+      expiresAt: payload.exp,
+      offlineUntil: null,
+      offlineDaysLeft: null,
+      offlineStatus: 'permanent_offline',
+      lockReason: null,
+    }
+  }
+
+  // רישיון מקוון רגיל עם חלון חסד של 14 ימי אופליין
+  const offMs = payload.off ? Date.parse(payload.off) : 0
+  const msLeft = offMs > 0 ? offMs - effectiveNow : 0
+  const daysLeft = offMs > 0 ? Math.max(0, Math.ceil(msLeft / DAY_MS)) : 0
+
+  if (offMs > 0 && msLeft <= 0) {
+    return {
+      ...baseState,
+      ownerName: payload.owner || '',
+      mode: 'online',
+      expiresAt: payload.exp,
+      offlineUntil: payload.off,
+      offlineDaysLeft: 0,
+      offlineStatus: 'expired',
+      lockReason: 'עברו 14 ימים ללא חיבור לשרת. התחבר לאינטרנט לרגע כדי להמשיך ב-VIP.',
+    }
+  }
+
+  const syncedRecently =
+    vault.lastServerStatus === 'online' &&
+    vault.lastServerSyncAt !== null &&
+    now - vault.lastServerSyncAt < DAY_MS
+
+  let offlineStatus: EvaluatedLicenseState['offlineStatus'] = 'online'
+  if (!syncedRecently) {
+    offlineStatus = daysLeft <= 4 ? 'urgent' : 'subtle'
+  }
+
+  return {
+    ...baseState,
+    isVip: true,
+    plan: payload.plan || 'vip_pro',
+    ownerName: payload.owner || '',
+    mode: 'online',
+    expiresAt: payload.exp,
+    offlineUntil: payload.off,
+    offlineDaysLeft: daysLeft,
+    offlineStatus,
+    lockReason: null,
+  }
+}
+
+// =========================================================================
+// 2. תקשורת רשת דרך net.fetch (תמיכה מלאה בתעודות נטפרי / אתרוג / רימון)
+// =========================================================================
+async function callEdgeFunction(payload: Record<string, unknown>): Promise<{
+  ok: boolean
+  data?: Record<string, unknown>
+  blockedByFilter?: boolean
+  networkError?: boolean
+  error?: string
+}> {
+  const controller = new AbortController()
+  const timeoutId = setTimeout(() => controller.abort(), 12000)
+
+  try {
+    const res = await net.fetch(LICENSE_SYNC_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        'apikey': SUPABASE_ANON_KEY,
+      },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    })
+
+    const contentType = (res.headers.get('content-type') || '').toLowerCase()
+    const rawText = await res.text()
+
+    // זיהוי דפי חסימה של סינון אינטרנט (למשל NetFree 418 או דף HTML במקום JSON)
+    if (res.status === 418 || !contentType.includes('application/json') || rawText.trim().startsWith('<')) {
+      return {
+        ok: false,
+        blockedByFilter: true,
+        error: 'נראה שסינון האינטרנט חוסם את הגישה לשרת. ניתן להמשיך לעבוד אופליין או להפעיל קוד אופליין למחשב זה.',
+      }
+    }
+
+    const parsed = JSON.parse(rawText) as Record<string, unknown>
+    if (!res.ok || parsed.ok === false) {
+      return {
+        ok: false,
+        data: parsed,
+        error: String(parsed.error || `שגיאת שרת (${res.status})`),
+      }
+    }
+
+    return { ok: true, data: parsed }
+  } catch (err) {
+    return {
+      ok: false,
+      networkError: true,
+      error: err instanceof Error ? err.message : 'אין חיבור לרשת כרגע',
+    }
+  } finally {
+    clearTimeout(timeoutId)
+  }
+}
+
+// =========================================================================
+// 3. יצירת חלון האפליקציה + נעילת DevTools בגרסת הייצור
+// =========================================================================
 function isExternalUrl(url: string): boolean {
   return url.startsWith('https://') || url.startsWith('http://') || url.startsWith('mailto:')
 }
@@ -43,10 +415,27 @@ function createWindow() {
     icon: path.join(VITE_PUBLIC_PATH, 'icon.ico'),
     webPreferences: {
       preload: path.join(__dirname, 'preload.mjs'),
+      devTools: !app.isPackaged,
     },
   })
 
-  // פתיחת קישורים חיצוניים (מפתח Gemini AI, וואטסאפ, מייל) בדפדפן/תוכנת המייל של המשתמש ולא בתוך חלון Electron
+  // חסימת פתיחת DevTools בקיצורי מקלדת בגרסת הייצור המותקנת
+  if (app.isPackaged) {
+    win.webContents.on('before-input-event', (event, input) => {
+      const key = input.key.toLowerCase()
+      const isDevToolsShortcut =
+        input.key === 'F12' ||
+        ((input.control || input.meta) && input.shift && (key === 'i' || key === 'j' || key === 'c'))
+      if (isDevToolsShortcut) {
+        event.preventDefault()
+      }
+    })
+    win.webContents.on('devtools-opened', () => {
+      win?.webContents.closeDevTools()
+    })
+  }
+
+  // פתיחת קישורים חיצוניים בדפדפן/תוכנת המייל של המשתמש ולא בתוך חלון Electron
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (isExternalUrl(url)) {
       shell.openExternal(url).catch(() => {})
@@ -63,7 +452,6 @@ function createWindow() {
     }
   })
 
-  // שליחת הודעה לחלון לאחר טעינת הדף
   win.webContents.on('did-finish-load', () => {
     win?.webContents.send('main-process-message', new Date().toLocaleString())
   })
@@ -81,11 +469,200 @@ function createWindow() {
   })
 }
 
-// הורדה אוטומטית שקטה ברקע והתקנה אוטומטית בסגירה הבאה (ללא צורך בלחיצת המשתמש)
+// =========================================================================
+// 4. ערוצי IPC מאובטחים לרישוי, סנכרון, אופליין ותמיכה
+// =========================================================================
+ipcMain.handle('license:get-state', () => {
+  const machineHash = getMachineHash()
+  const vault = readLicenseVault()
+  const now = Date.now()
+  if (now > vault.maxSeenTimestamp) {
+    vault.maxSeenTimestamp = now
+    writeLicenseVault(vault)
+  }
+  return evaluateLicenseState(vault, machineHash)
+})
+
+ipcMain.handle('license:sync', async (_event, rawArgs: Record<string, unknown>) => {
+  const machineHash = getMachineHash()
+  const vault = readLicenseVault()
+
+  const res = await callEdgeFunction({
+    action: 'sync',
+    user_id: String(rawArgs?.userId ?? '').trim(),
+    machine_hash: machineHash,
+    display_name: String(rawArgs?.displayName ?? '').trim(),
+    email: String(rawArgs?.email ?? '').trim(),
+    phone: rawArgs?.phone !== undefined ? String(rawArgs.phone).trim() : undefined,
+    app_version: String(rawArgs?.appVersion ?? app.getVersion()),
+    sessions_count: Number(rawArgs?.sessionsCount ?? 0),
+    total_launches: Number(rawArgs?.totalLaunches ?? 0),
+  })
+
+  if (res.ok && res.data) {
+    const serverTimeMs = Date.parse(String(res.data.server_time ?? ''))
+    const now = Date.now()
+    vault.maxSeenTimestamp = Math.max(
+      vault.maxSeenTimestamp,
+      now,
+      isNaN(serverTimeMs) ? 0 : serverTimeMs
+    )
+    vault.lastServerSyncAt = now
+    vault.lastServerStatus = 'online'
+
+    if (res.data.vip_active && typeof res.data.token === 'string') {
+      const verified = verifySignedToken(res.data.token)
+      if (verified && verified.mh.toUpperCase() === machineHash.toUpperCase()) {
+        vault.token = res.data.token
+      }
+    } else if (res.data.vip_active === false) {
+      // שומר על רישיון אופליין קבוע (נתיב) אם קיים ותקף; מבטל מנוי מקוון שפג/בוטל בשרת
+      const existingPayload = vault.token ? verifySignedToken(vault.token) : null
+      if (!existingPayload || existingPayload.mode !== 'offline_permanent') {
+        vault.token = null
+      }
+    }
+
+    writeLicenseVault(vault)
+    return {
+      ok: true,
+      state: evaluateLicenseState(vault, machineHash),
+      serverLockReason: res.data.lock_reason ? String(res.data.lock_reason) : null,
+      unreadReplies: Number(res.data.unread_replies ?? 0),
+    }
+  }
+
+  // עבודה במצב אופליין / חסימת סינון — בלי להפיל את התוכנה
+  vault.lastServerStatus = res.blockedByFilter ? 'blocked' : 'offline'
+  if (Date.now() > vault.maxSeenTimestamp) {
+    vault.maxSeenTimestamp = Date.now()
+  }
+  writeLicenseVault(vault)
+
+  return {
+    ok: false,
+    blockedByFilter: Boolean(res.blockedByFilter),
+    networkError: Boolean(res.networkError),
+    error: res.error || 'לא ניתן להתחבר לשרת כרגע',
+    state: evaluateLicenseState(vault, machineHash),
+    serverLockReason: null,
+    unreadReplies: 0,
+  }
+})
+
+ipcMain.handle('license:activate-key', async (_event, rawArgs: Record<string, unknown>) => {
+  const machineHash = getMachineHash()
+  const vault = readLicenseVault()
+  const code = String(rawArgs?.code ?? '').trim()
+
+  if (!code) {
+    return { ok: false, error: 'נא להזין קוד רישיון', state: evaluateLicenseState(vault, machineHash) }
+  }
+
+  // אפשרות 1: קוד אופליין חתום (מתחיל ב-TT1.) — מאומת מקומית ללא צורך באינטרנט ונעול למחשב זה
+  if (code.startsWith('TT1.')) {
+    const payload = verifySignedToken(code)
+    if (!payload) {
+      return { ok: false, error: 'קוד האופליין אינו תקין או שגוי.', state: evaluateLicenseState(vault, machineHash) }
+    }
+    if (payload.mh.trim().toUpperCase() !== machineHash.trim().toUpperCase()) {
+      return {
+        ok: false,
+        error: 'קוד האופליין הזה הונפק עבור מחשב אחר ואינו מתאים למחשב זה.',
+        state: evaluateLicenseState(vault, machineHash),
+      }
+    }
+    if (payload.exp && Date.now() > Date.parse(payload.exp)) {
+      return { ok: false, error: 'תוקף קוד האופליין פג.', state: evaluateLicenseState(vault, machineHash) }
+    }
+
+    vault.token = code
+    if (Date.now() > vault.maxSeenTimestamp) vault.maxSeenTimestamp = Date.now()
+    writeLicenseVault(vault)
+    return {
+      ok: true,
+      offlineActivated: true,
+      state: evaluateLicenseState(vault, machineHash),
+    }
+  }
+
+  // אפשרות 2: קוד הפעלה מקוון (TT-XXXX-XXXX-XXXX) — מאומת וננעל למחשב זה בשרת
+  const res = await callEdgeFunction({
+    action: 'activate_key',
+    user_id: String(rawArgs?.userId ?? '').trim(),
+    machine_hash: machineHash,
+    code,
+    email: String(rawArgs?.email ?? '').trim(),
+    display_name: String(rawArgs?.displayName ?? '').trim(),
+  })
+
+  if (res.ok && res.data && typeof res.data.token === 'string') {
+    const verified = verifySignedToken(res.data.token)
+    if (verified && verified.mh.toUpperCase() === machineHash.toUpperCase()) {
+      const serverTimeMs = Date.parse(String(res.data.server_time ?? ''))
+      const now = Date.now()
+      vault.token = res.data.token
+      vault.lastServerSyncAt = now
+      vault.lastServerStatus = 'online'
+      vault.maxSeenTimestamp = Math.max(vault.maxSeenTimestamp, now, isNaN(serverTimeMs) ? 0 : serverTimeMs)
+      writeLicenseVault(vault)
+      return { ok: true, state: evaluateLicenseState(vault, machineHash) }
+    }
+  }
+
+  return {
+    ok: false,
+    blockedByFilter: Boolean(res.blockedByFilter),
+    error: res.error || 'הפעלת קוד הרישיון נכשלה',
+    state: evaluateLicenseState(vault, machineHash),
+  }
+})
+
+ipcMain.handle('license:clear-vault', () => {
+  clearLicenseVaultFile()
+  const machineHash = getMachineHash()
+  return evaluateLicenseState(readLicenseVault(), machineHash)
+})
+
+ipcMain.handle('support:create-ticket', async (_event, rawArgs: Record<string, unknown>) => {
+  const machineHash = getMachineHash()
+  return callEdgeFunction({
+    action: 'create_ticket',
+    user_id: String(rawArgs?.userId ?? '').trim(),
+    machine_hash: machineHash,
+    email: String(rawArgs?.email ?? '').trim(),
+    display_name: String(rawArgs?.displayName ?? '').trim(),
+    category: String(rawArgs?.category ?? 'question'),
+    message: String(rawArgs?.message ?? '').trim(),
+    app_version: String(rawArgs?.appVersion ?? app.getVersion()),
+    is_vip: Boolean(rawArgs?.isVip),
+  })
+})
+
+ipcMain.handle('support:get-tickets', async (_event, rawArgs: Record<string, unknown>) => {
+  const machineHash = getMachineHash()
+  return callEdgeFunction({
+    action: 'get_tickets',
+    user_id: String(rawArgs?.userId ?? '').trim(),
+    machine_hash: machineHash,
+  })
+})
+
+ipcMain.handle('support:mark-read', async (_event, rawArgs: Record<string, unknown>) => {
+  const machineHash = getMachineHash()
+  return callEdgeFunction({
+    action: 'mark_tickets_read',
+    user_id: String(rawArgs?.userId ?? '').trim(),
+    machine_hash: machineHash,
+  })
+})
+
+// =========================================================================
+// 5. עדכונים אוטומטיים, מצב מיני צף וזיהוי חוסר פעילות
+// =========================================================================
 autoUpdater.autoDownload = true
 autoUpdater.autoInstallOnAppQuit = true
 
-// מעבר עדכונים לחלון ה-React
 autoUpdater.on('update-available', (info: { version: string }) => {
   win?.webContents.send('update-status', { type: 'available', version: info.version })
 })
@@ -109,9 +686,7 @@ autoUpdater.on('error', (err: Error) => {
   win?.webContents.send('update-status', { type: 'error', message: err?.message || String(err) })
 })
 
-// קבלת קריאות מה-React (IPC)
 ipcMain.on('check-for-update', () => {
-  // במצב פיתוח (ללא התקנה) אין קובץ עדכון מקומי, נחזיר הודעה מסודרת
   if (!app.isPackaged) {
     win?.webContents.send('update-status', { type: 'not-available' })
     return
@@ -131,7 +706,6 @@ ipcMain.on('restart-and-install', () => {
   autoUpdater.quitAndInstall()
 })
 
-// מעבר אמיתי למצב מיני צף בפינת המסך (מעל כל שאר החלונות)
 ipcMain.on('enter-mini-mode', () => {
   if (!win || win.isDestroyed() || isMiniWindowActive) return
   try {
@@ -169,7 +743,6 @@ ipcMain.on('enter-mini-mode', () => {
   }
 })
 
-// חזרה נקייה ממצב מיני לגודל ולמיקום המקוריים של החלון
 ipcMain.on('exit-mini-mode', () => {
   if (!win || win.isDestroyed() || !isMiniWindowActive) return
   try {
@@ -198,16 +771,12 @@ ipcMain.on('exit-mini-mode', () => {
   }
 })
 
-// בדיקה תקופתית שקטה מרחוק כל 6 שעות (למשתמשים שמשאירים את התוכנה פתוחה)
 const updateCheckInterval = setInterval(() => {
   if (app.isPackaged && win && !win.isDestroyed()) {
-    autoUpdater.checkForUpdates().catch(() => {
-      // התעלמות שקטה משגיאת רשת בבדיקה תקופתית ברקע
-    })
+    autoUpdater.checkForUpdates().catch(() => {})
   }
 }, 6 * 60 * 60 * 1000)
 
-// מנגנון ניטור חוסר פעילות במחשב (Smart Idle Detection)
 const idleCheckInterval = setInterval(() => {
   if (win && !win.isDestroyed()) {
     const idleSeconds = powerMonitor.getSystemIdleTime()
@@ -235,12 +804,9 @@ app.on('activate', () => {
 
 app.whenReady().then(() => {
   createWindow()
-  // בדיקה והורדה אוטומטית שקטה 6 שניות לאחר פתיחת התוכנה (בגרסה המותקנת בלבד)
   if (app.isPackaged) {
     setTimeout(() => {
-      autoUpdater.checkForUpdates().catch(() => {
-        // התעלמות שקטה משגיאת רשת בהפעלה אוטומטית
-      })
+      autoUpdater.checkForUpdates().catch(() => {})
     }, 6000)
   }
 })

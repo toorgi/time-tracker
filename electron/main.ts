@@ -1,4 +1,16 @@
-import { app, BrowserWindow, ipcMain, net, powerMonitor, safeStorage, screen, shell } from 'electron'
+import {
+  app,
+  BrowserWindow,
+  ipcMain,
+  Menu,
+  nativeImage,
+  net,
+  powerMonitor,
+  safeStorage,
+  screen,
+  shell,
+  Tray,
+} from 'electron'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 import fs from 'node:fs'
@@ -30,6 +42,7 @@ interface LicenseVault {
   maxSeenTimestamp: number
   lastServerSyncAt: number | null
   lastServerStatus: 'online' | 'offline' | 'blocked'
+  allowManualCode: boolean
 }
 
 interface EvaluatedLicenseState {
@@ -45,6 +58,16 @@ interface EvaluatedLicenseState {
   lastServerSyncAt: number | null
   hasStoredToken: boolean
   lockReason: string | null
+  allowManualCode: boolean
+}
+
+interface TrayTimerState {
+  isWorking: boolean
+  isPaused: boolean
+  formattedTime: string
+  projectName: string
+  isMiniMode: boolean
+  progressRatio?: number
 }
 
 const SUPABASE_URL = 'https://lmgpqavzkvlnixgiokzy.supabase.co'
@@ -66,10 +89,24 @@ const VITE_PUBLIC_PATH = VITE_DEV_SERVER_URL ? path.join(APP_ROOT, 'public') : R
 process.env.VITE_PUBLIC = VITE_PUBLIC_PATH
 
 let win: BrowserWindow | null = null
+let tray: Tray | null = null
 let savedNormalBounds: WindowBounds | null = null
 let wasMaximizedBeforeMini = false
 let isMiniWindowActive = false
 let cachedMachineHash: string | null = null
+let isQuitting = false
+let minimizeToTrayEnabled = true
+let hasShownTrayBalloon = false
+let suspendTimestamp: number | null = null
+
+let currentTrayState: TrayTimerState = {
+  isWorking: false,
+  isPaused: false,
+  formattedTime: '00:00:00',
+  projectName: 'פרויקט ראשי',
+  isMiniMode: false,
+  progressRatio: 0,
+}
 
 // =========================================================================
 // 1. מנוע זיהוי חומרה יציב (MachineGuid) + אימות חתימת Ed25519 + כספת מוצפנת
@@ -124,6 +161,7 @@ function readLicenseVault(): LicenseVault {
     maxSeenTimestamp: Date.now(),
     lastServerSyncAt: null,
     lastServerStatus: 'offline',
+    allowManualCode: false,
   }
 
   try {
@@ -142,17 +180,18 @@ function readLicenseVault(): LicenseVault {
     const parsed = JSON.parse(jsonText) as Partial<LicenseVault>
     return {
       token: typeof parsed.token === 'string' && parsed.token.trim() ? parsed.token.trim() : null,
-      maxSeenTimestamp: typeof parsed.maxSeenTimestamp === 'number' && parsed.maxSeenTimestamp > 0
-        ? parsed.maxSeenTimestamp
-        : Date.now(),
+      maxSeenTimestamp:
+        typeof parsed.maxSeenTimestamp === 'number' && parsed.maxSeenTimestamp > 0
+          ? parsed.maxSeenTimestamp
+          : Date.now(),
       lastServerSyncAt: typeof parsed.lastServerSyncAt === 'number' ? parsed.lastServerSyncAt : null,
       lastServerStatus:
         parsed.lastServerStatus === 'online' || parsed.lastServerStatus === 'blocked'
           ? parsed.lastServerStatus
           : 'offline',
+      allowManualCode: Boolean(parsed.allowManualCode),
     }
   } catch {
-    // אם הקובץ הועתק ממחשב אחר (DPAPI לא יפענח) או הושחת — מתייחסים כאל ריק
     return defaultVault
   }
 }
@@ -229,9 +268,9 @@ function evaluateLicenseState(vault: LicenseVault, machineHash: string): Evaluat
     lastServerSyncAt: vault.lastServerSyncAt,
     hasStoredToken: Boolean(vault.token),
     lockReason: null,
+    allowManualCode: Boolean(vault.allowManualCode),
   }
 
-  // בדיקת הזזת שעון אחורה במחשב (מעל 24 שעות אחורה מהזמן האחרון שנראה)
   const isClockRolledBack =
     vault.maxSeenTimestamp > 0 && now < vault.maxSeenTimestamp - CLOCK_ROLLBACK_TOLERANCE_MS
 
@@ -281,7 +320,6 @@ function evaluateLicenseState(vault: LicenseVault, machineHash: string): Evaluat
     }
   }
 
-  // רישיון אופליין קבוע (למשתמשי נתיב / מחשבים חסומים) — נעול למחשב זה ופטור מבדיקת 14 יום
   if (payload.mode === 'offline_permanent') {
     return {
       ...baseState,
@@ -297,7 +335,6 @@ function evaluateLicenseState(vault: LicenseVault, machineHash: string): Evaluat
     }
   }
 
-  // רישיון מקוון רגיל עם חלון חסד של 14 ימי אופליין
   const offMs = payload.off ? Date.parse(payload.off) : 0
   const msLeft = offMs > 0 ? offMs - effectiveNow : 0
   const daysLeft = offMs > 0 ? Math.max(0, Math.ceil(msLeft / DAY_MS)) : 0
@@ -367,7 +404,6 @@ async function callEdgeFunction(payload: Record<string, unknown>): Promise<{
     const contentType = (res.headers.get('content-type') || '').toLowerCase()
     const rawText = await res.text()
 
-    // זיהוי דפי חסימה של סינון אינטרנט (למשל NetFree 418 או דף HTML במקום JSON)
     if (res.status === 418 || !contentType.includes('application/json') || rawText.trim().startsWith('<')) {
       return {
         ok: false,
@@ -398,7 +434,125 @@ async function callEdgeFunction(payload: Record<string, unknown>): Promise<{
 }
 
 // =========================================================================
-// 3. יצירת חלון האפליקציה + נעילת DevTools בגרסת הייצור
+// 3. System Tray + אייקון חי בשורת המשימות של Windows
+// =========================================================================
+function getAppIconPath(): string {
+  const candidate = path.join(VITE_PUBLIC_PATH, 'icon.ico')
+  if (fs.existsSync(candidate)) return candidate
+  return path.join(APP_ROOT, 'public', 'icon.ico')
+}
+
+function showMainWindow(): void {
+  if (!win || win.isDestroyed()) {
+    createWindow()
+    return
+  }
+  if (win.isMinimized()) win.restore()
+  if (!win.isVisible()) win.show()
+  win.focus()
+}
+
+function refreshTrayAndTaskbar(): void {
+  const { isWorking, isPaused, formattedTime, projectName, isMiniMode, progressRatio } = currentTrayState
+
+  // עדכון כותרת ופס התקדמות על אייקון התוכנה בשורת המשימות של Windows
+  if (win && !win.isDestroyed()) {
+    if (isWorking) {
+      const prefix = isPaused ? '⏸️ הפסקה' : '🟢 עובד'
+      win.setTitle(`${prefix} ${formattedTime} • ${projectName} | TimeTracker`)
+      const clampedProgress =
+        typeof progressRatio === 'number' && !isNaN(progressRatio)
+          ? Math.max(0.05, Math.min(1, progressRatio))
+          : 1
+      win.setProgressBar(clampedProgress, { mode: isPaused ? 'paused' : 'normal' })
+    } else {
+      win.setTitle(isMiniMode ? 'TimeTracker • מצב מיני' : 'TimeTracker')
+      win.setProgressBar(-1)
+    }
+  }
+
+  if (!tray || tray.isDestroyed()) return
+
+  const statusLine = isWorking
+    ? isPaused
+      ? `⏸️ בהפסקה • ${formattedTime} (${projectName})`
+      : `🟢 עובד כעת • ${formattedTime} (${projectName})`
+    : `⚪ TimeTracker • מוכן לעבודה`
+
+  tray.setToolTip(statusLine)
+
+  const menuTemplate: Electron.MenuItemConstructorOptions[] = [
+    { label: statusLine, enabled: false },
+    { type: 'separator' },
+    ...(isWorking
+      ? [
+          {
+            label: isPaused ? '▶️ חזור מהפסקה' : '⏸️ יציאה להפסקה',
+            click: () => {
+              win?.webContents.send('tray:action', 'toggle-pause')
+            },
+          },
+          {
+            label: '⏹️ סיום ושמירת משמרת',
+            click: () => {
+              showMainWindow()
+              win?.webContents.send('tray:action', 'stop-work')
+            },
+          },
+        ]
+      : [
+          {
+            label: '▶️ התחל עבודה עכשיו',
+            click: () => {
+              win?.webContents.send('tray:action', 'start-work')
+            },
+          },
+        ]),
+    { type: 'separator' },
+    {
+      label: isMiniMode ? '🗖 חזור לחלון מלא' : '⤢ פתח מצב מיני צף',
+      click: () => {
+        showMainWindow()
+        win?.webContents.send('tray:action', 'toggle-mini')
+      },
+    },
+    {
+      label: '🖥️ פתח את TimeTracker',
+      click: () => showMainWindow(),
+    },
+    { type: 'separator' },
+    {
+      label: '❌ יציאה מלאה מהתוכנה',
+      click: () => {
+        isQuitting = true
+        app.quit()
+      },
+    },
+  ]
+
+  tray.setContextMenu(Menu.buildFromTemplate(menuTemplate))
+}
+
+function createTray(): void {
+  if (tray && !tray.isDestroyed()) return
+  try {
+    const iconPath = getAppIconPath()
+    const icon = fs.existsSync(iconPath)
+      ? nativeImage.createFromPath(iconPath)
+      : nativeImage.createEmpty()
+
+    tray = new Tray(icon)
+    tray.setToolTip('TimeTracker • מעקב שעות עבודה')
+    tray.on('click', () => showMainWindow())
+    tray.on('double-click', () => showMainWindow())
+    refreshTrayAndTaskbar()
+  } catch (err) {
+    console.error('Failed to initialize System Tray:', err)
+  }
+}
+
+// =========================================================================
+// 4. יצירת חלון האפליקציה + נעילת DevTools בגרסת הייצור
 // =========================================================================
 function isExternalUrl(url: string): boolean {
   return url.startsWith('https://') || url.startsWith('http://') || url.startsWith('mailto:')
@@ -412,14 +566,13 @@ function createWindow() {
     minWidth: 820,
     minHeight: 620,
     autoHideMenuBar: true,
-    icon: path.join(VITE_PUBLIC_PATH, 'icon.ico'),
+    icon: getAppIconPath(),
     webPreferences: {
       preload: path.join(__dirname, 'preload.mjs'),
       devTools: !app.isPackaged,
     },
   })
 
-  // חסימת פתיחת DevTools בקיצורי מקלדת בגרסת הייצור המותקנת
   if (app.isPackaged) {
     win.webContents.on('before-input-event', (event, input) => {
       const key = input.key.toLowerCase()
@@ -435,7 +588,6 @@ function createWindow() {
     })
   }
 
-  // פתיחת קישורים חיצוניים בדפדפן/תוכנת המייל של המשתמש ולא בתוך חלון Electron
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (isExternalUrl(url)) {
       shell.openExternal(url).catch(() => {})
@@ -454,6 +606,29 @@ function createWindow() {
 
   win.webContents.on('did-finish-load', () => {
     win?.webContents.send('main-process-message', new Date().toLocaleString())
+    refreshTrayAndTaskbar()
+  })
+
+  // מזעור נקי ל-System Tray במקום סגירה מוחלטת (כשמופעל בהגדרות)
+  win.on('close', (event) => {
+    if (!isQuitting && minimizeToTrayEnabled && tray && !tray.isDestroyed()) {
+      event.preventDefault()
+      win?.hide()
+      if (process.platform === 'win32' && !hasShownTrayBalloon) {
+        hasShownTrayBalloon = true
+        try {
+          tray.displayBalloon({
+            title: 'TimeTracker ממשיך לפעול ברקע',
+            content: currentTrayState.isWorking
+              ? 'הטיימר שלך ממשיך לרוץ בשקט. לחץ על האייקון ליד השעון לפתיחה או יציאה.'
+              : 'התוכנה ממוזערת ליד השעון. לחיצה ימנית על האייקון מאפשרת התחלת עבודה מהירה או יציאה.',
+            iconType: 'info',
+          })
+        } catch {
+          // ignore balloon error on unsupported systems
+        }
+      }
+    }
   })
 
   if (VITE_DEV_SERVER_URL) {
@@ -470,7 +645,7 @@ function createWindow() {
 }
 
 // =========================================================================
-// 4. ערוצי IPC מאובטחים לרישוי, סנכרון, אופליין ותמיכה
+// 5. ערוצי IPC מאובטחים לרישוי, סנכרון, אופליין, תמיכה, Tray ומיני חכם
 // =========================================================================
 ipcMain.handle('license:get-state', () => {
   const machineHash = getMachineHash()
@@ -509,6 +684,7 @@ ipcMain.handle('license:sync', async (_event, rawArgs: Record<string, unknown>) 
     )
     vault.lastServerSyncAt = now
     vault.lastServerStatus = 'online'
+    vault.allowManualCode = Boolean(res.data.allow_manual_code)
 
     if (res.data.vip_active && typeof res.data.token === 'string') {
       const verified = verifySignedToken(res.data.token)
@@ -516,7 +692,6 @@ ipcMain.handle('license:sync', async (_event, rawArgs: Record<string, unknown>) 
         vault.token = res.data.token
       }
     } else if (res.data.vip_active === false) {
-      // שומר על רישיון אופליין קבוע (נתיב) אם קיים ותקף; מבטל מנוי מקוון שפג/בוטל בשרת
       const existingPayload = vault.token ? verifySignedToken(vault.token) : null
       if (!existingPayload || existingPayload.mode !== 'offline_permanent') {
         vault.token = null
@@ -532,7 +707,6 @@ ipcMain.handle('license:sync', async (_event, rawArgs: Record<string, unknown>) 
     }
   }
 
-  // עבודה במצב אופליין / חסימת סינון — בלי להפיל את התוכנה
   vault.lastServerStatus = res.blockedByFilter ? 'blocked' : 'offline'
   if (Date.now() > vault.maxSeenTimestamp) {
     vault.maxSeenTimestamp = Date.now()
@@ -559,7 +733,6 @@ ipcMain.handle('license:activate-key', async (_event, rawArgs: Record<string, un
     return { ok: false, error: 'נא להזין קוד רישיון', state: evaluateLicenseState(vault, machineHash) }
   }
 
-  // אפשרות 1: קוד אופליין חתום (מתחיל ב-TT1.) — מאומת מקומית ללא צורך באינטרנט ונעול למחשב זה
   if (code.startsWith('TT1.')) {
     const payload = verifySignedToken(code)
     if (!payload) {
@@ -586,7 +759,6 @@ ipcMain.handle('license:activate-key', async (_event, rawArgs: Record<string, un
     }
   }
 
-  // אפשרות 2: קוד הפעלה מקוון (TT-XXXX-XXXX-XXXX) — מאומת וננעל למחשב זה בשרת
   const res = await callEdgeFunction({
     action: 'activate_key',
     user_id: String(rawArgs?.userId ?? '').trim(),
@@ -657,8 +829,51 @@ ipcMain.handle('support:mark-read', async (_event, rawArgs: Record<string, unkno
   })
 })
 
+// ערוצי System Tray + Smart Floating Pill
+ipcMain.on('tray:update-state', (_event, payload: Partial<TrayTimerState>) => {
+  if (!payload || typeof payload !== 'object') return
+  currentTrayState = {
+    isWorking: Boolean(payload.isWorking),
+    isPaused: Boolean(payload.isPaused),
+    formattedTime: String(payload.formattedTime || '00:00:00'),
+    projectName: String(payload.projectName || 'פרויקט ראשי'),
+    isMiniMode: Boolean(payload.isMiniMode),
+    progressRatio: typeof payload.progressRatio === 'number' ? payload.progressRatio : currentTrayState.progressRatio,
+  }
+  refreshTrayAndTaskbar()
+})
+
+ipcMain.on('tray:set-minimize-on-close', (_event, enabled: boolean) => {
+  minimizeToTrayEnabled = Boolean(enabled)
+})
+
+ipcMain.on('mini:set-opacity', (_event, rawOpacity: number) => {
+  if (!win || win.isDestroyed() || !isMiniWindowActive) return
+  const clamped = Math.max(0.35, Math.min(1, Number(rawOpacity) || 1))
+  win.setOpacity(clamped)
+})
+
+ipcMain.on('mini:set-size', (_event, dims: { width?: number; height?: number }) => {
+  if (!win || win.isDestroyed() || !isMiniWindowActive) return
+  const bounds = win.getBounds()
+  const nextW = Math.max(300, Math.min(460, Math.round(dims?.width || bounds.width)))
+  const nextH = Math.max(120, Math.min(360, Math.round(dims?.height || bounds.height)))
+  const heightDiff = nextH - bounds.height
+  win.setResizable(true)
+  win.setBounds(
+    {
+      x: bounds.x,
+      y: Math.max(0, bounds.y - heightDiff),
+      width: nextW,
+      height: nextH,
+    },
+    true
+  )
+  win.setResizable(false)
+})
+
 // =========================================================================
-// 5. עדכונים אוטומטיים, מצב מיני צף וזיהוי חוסר פעילות
+// 6. עדכונים אוטומטיים, מצב מיני חכם (Smart Floating Pill) ומגן שינה
 // =========================================================================
 autoUpdater.autoDownload = true
 autoUpdater.autoInstallOnAppQuit = true
@@ -703,6 +918,7 @@ ipcMain.on('start-download-update', () => {
 })
 
 ipcMain.on('restart-and-install', () => {
+  isQuitting = true
   autoUpdater.quitAndInstall()
 })
 
@@ -716,11 +932,11 @@ ipcMain.on('enter-mini-mode', () => {
     savedNormalBounds = win.getBounds()
     const display = screen.getDisplayMatching(savedNormalBounds)
     const { x, y, height } = display.workArea
-    const miniWidth = 340
-    const miniHeight = 240
+    const miniWidth = 360
+    const miniHeight = 190
 
     isMiniWindowActive = true
-    win.setMinimumSize(300, 210)
+    win.setMinimumSize(300, 120)
     win.setResizable(true)
     win.setBounds(
       {
@@ -734,10 +950,12 @@ ipcMain.on('enter-mini-mode', () => {
     win.setMaximizable(false)
     win.setResizable(false)
     win.setAlwaysOnTop(true, 'floating')
+    win.setOpacity(1)
     if (process.platform === 'darwin') {
       win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
     }
-    win.setTitle('TimeTracker • מצב מיני')
+    currentTrayState.isMiniMode = true
+    refreshTrayAndTaskbar()
   } catch (err) {
     console.error('Failed to enter mini mode:', err)
   }
@@ -747,6 +965,7 @@ ipcMain.on('exit-mini-mode', () => {
   if (!win || win.isDestroyed() || !isMiniWindowActive) return
   try {
     isMiniWindowActive = false
+    win.setOpacity(1)
     if (process.platform === 'darwin') {
       win.setVisibleOnAllWorkspaces(false)
     }
@@ -754,7 +973,6 @@ ipcMain.on('exit-mini-mode', () => {
     win.setResizable(true)
     win.setMaximizable(true)
     win.setMinimumSize(820, 620)
-    win.setTitle('TimeTracker')
 
     if (savedNormalBounds) {
       win.setBounds(savedNormalBounds, true)
@@ -766,6 +984,8 @@ ipcMain.on('exit-mini-mode', () => {
     if (wasMaximizedBeforeMini) {
       win.maximize()
     }
+    currentTrayState.isMiniMode = false
+    refreshTrayAndTaskbar()
   } catch (err) {
     console.error('Failed to exit mini mode:', err)
   }
@@ -785,12 +1005,17 @@ const idleCheckInterval = setInterval(() => {
 }, 3000)
 
 app.on('before-quit', () => {
+  isQuitting = true
   clearInterval(updateCheckInterval)
   clearInterval(idleCheckInterval)
+  if (tray && !tray.isDestroyed()) {
+    tray.destroy()
+    tray = null
+  }
 })
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
+  if (process.platform !== 'darwin' && isQuitting) {
     app.quit()
     win = null
   }
@@ -799,11 +1024,36 @@ app.on('window-all-closed', () => {
 app.on('activate', () => {
   if (BrowserWindow.getAllWindows().length === 0) {
     createWindow()
+  } else {
+    showMainWindow()
   }
 })
 
 app.whenReady().then(() => {
   createWindow()
+  createTray()
+
+  // מגן שינה וכיבוי מחשב (Sleep / Lid-Close Detector)
+  powerMonitor.on('suspend', () => {
+    suspendTimestamp = Date.now()
+  })
+
+  powerMonitor.on('resume', () => {
+    if (!suspendTimestamp) return
+    const resumeAt = Date.now()
+    const sleptSeconds = Math.floor((resumeAt - suspendTimestamp) / 1000)
+    const suspendAt = suspendTimestamp
+    suspendTimestamp = null
+
+    if (sleptSeconds >= 60 && win && !win.isDestroyed()) {
+      win.webContents.send('system-sleep-detected', {
+        suspendAt,
+        resumeAt,
+        sleptSeconds,
+      })
+    }
+  })
+
   if (app.isPackaged) {
     setTimeout(() => {
       autoUpdater.checkForUpdates().catch(() => {})

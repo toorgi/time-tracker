@@ -98,6 +98,8 @@ let isQuitting = false
 let minimizeToTrayEnabled = true
 let hasShownTrayBalloon = false
 let suspendTimestamp: number | null = null
+let updateCheckInterval: ReturnType<typeof setInterval> | null = null
+let idleCheckInterval: ReturnType<typeof setInterval> | null = null
 
 let currentTrayState: TrayTimerState = {
   isWorking: false,
@@ -991,72 +993,91 @@ ipcMain.on('exit-mini-mode', () => {
   }
 })
 
-const updateCheckInterval = setInterval(() => {
-  if (app.isPackaged && win && !win.isDestroyed()) {
-    autoUpdater.checkForUpdates().catch(() => {})
-  }
-}, 6 * 60 * 60 * 1000)
+// =========================================================================
+// 7. נעילת מופע יחיד (Single Instance Lock) + מחזור חיי האפליקציה
+// =========================================================================
+const gotTheLock = app.requestSingleInstanceLock()
 
-const idleCheckInterval = setInterval(() => {
-  if (win && !win.isDestroyed()) {
-    const idleSeconds = powerMonitor.getSystemIdleTime()
-    win.webContents.send('system-idle-time', idleSeconds)
-  }
-}, 3000)
-
-app.on('before-quit', () => {
-  isQuitting = true
-  clearInterval(updateCheckInterval)
-  clearInterval(idleCheckInterval)
-  if (tray && !tray.isDestroyed()) {
-    tray.destroy()
-    tray = null
-  }
-})
-
-app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin' && isQuitting) {
-    app.quit()
-    win = null
-  }
-})
-
-app.on('activate', () => {
-  if (BrowserWindow.getAllWindows().length === 0) {
-    createWindow()
-  } else {
+if (!gotTheLock) {
+  app.quit()
+} else {
+  app.on('second-instance', () => {
     showMainWindow()
-  }
-})
-
-app.whenReady().then(() => {
-  createWindow()
-  createTray()
-
-  // מגן שינה וכיבוי מחשב (Sleep / Lid-Close Detector)
-  powerMonitor.on('suspend', () => {
-    suspendTimestamp = Date.now()
   })
 
-  powerMonitor.on('resume', () => {
-    if (!suspendTimestamp) return
-    const resumeAt = Date.now()
-    const sleptSeconds = Math.floor((resumeAt - suspendTimestamp) / 1000)
-    const suspendAt = suspendTimestamp
-    suspendTimestamp = null
-
-    if (sleptSeconds >= 60 && win && !win.isDestroyed()) {
-      win.webContents.send('system-sleep-detected', {
-        suspendAt,
-        resumeAt,
-        sleptSeconds,
-      })
+  app.on('before-quit', () => {
+    isQuitting = true
+    if (updateCheckInterval) {
+      clearInterval(updateCheckInterval)
+      updateCheckInterval = null
+    }
+    if (idleCheckInterval) {
+      clearInterval(idleCheckInterval)
+      idleCheckInterval = null
+    }
+    if (tray && !tray.isDestroyed()) {
+      tray.destroy()
+      tray = null
     }
   })
 
-  if (app.isPackaged) {
-    setTimeout(() => {
-      autoUpdater.checkForUpdates().catch(() => {})
-    }, 6000)
-  }
-})
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin' && isQuitting) {
+      app.quit()
+      win = null
+    }
+  })
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) {
+      createWindow()
+    } else {
+      showMainWindow()
+    }
+  })
+
+  app.whenReady().then(() => {
+    createWindow()
+    createTray()
+
+    updateCheckInterval = setInterval(() => {
+      if (app.isPackaged && win && !win.isDestroyed()) {
+        autoUpdater.checkForUpdates().catch(() => {})
+      }
+    }, 6 * 60 * 60 * 1000)
+
+    idleCheckInterval = setInterval(() => {
+      if (win && !win.isDestroyed()) {
+        const idleSeconds = powerMonitor.getSystemIdleTime()
+        win.webContents.send('system-idle-time', idleSeconds)
+      }
+    }, 3000)
+
+    // מגן שינה וכיבוי מחשב (Sleep / Lid-Close Detector)
+    powerMonitor.on('suspend', () => {
+      suspendTimestamp = Date.now()
+    })
+
+    powerMonitor.on('resume', () => {
+      if (!suspendTimestamp) return
+      const resumeAt = Date.now()
+      const sleptSeconds = Math.floor((resumeAt - suspendTimestamp) / 1000)
+      const suspendAt = suspendTimestamp
+      suspendTimestamp = null
+
+      if (sleptSeconds >= 60 && win && !win.isDestroyed()) {
+        win.webContents.send('system-sleep-detected', {
+          suspendAt,
+          resumeAt,
+          sleptSeconds,
+        })
+      }
+    })
+
+    if (app.isPackaged) {
+      setTimeout(() => {
+        autoUpdater.checkForUpdates().catch(() => {})
+      }, 6000)
+    }
+  })
+}

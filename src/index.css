@@ -1,5 +1,9 @@
 @import "tailwindcss";
 
+/* =========================================================================
+   TimeTracker — עיצוב בסיס וחוקי הדפסה קבועים (src/index.css)
+   ========================================================================= */
+
 @layer base {
   html,
   body {
@@ -7,11 +11,84 @@
   }
 }
 
+/* =========================================================================
+   חוקי הדפסה קבועים ל-PDF (מחליפים את הזרקת ה-style הזמנית ב-JS)
+   פותרים: חיתוך טבלאות ארוכות, טקסט לבן-על-לבן במצב לילה ושבירת שורות
+   ========================================================================= */
 @media print {
-  body {
+  @page {
+    size: A4 portrait;
+    margin: 12mm;
+  }
+
+  /* רקע לבן, טקסט שחור וביטול גלילה פנימית שחוסמת מעבר לעמודים הבאים */
+  html,
+  body,
+  #root {
+    background: #ffffff !important;
+    background-image: none !important;
+    color: #000000 !important;
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    overflow: visible !important;
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  /* ביטול הגבלות גובה/גלילה, צללים וטשטוש רקע בכל המעטפות הראשיות */
+  main,
+  section,
+  article,
+  .print-overflow-visible {
+    overflow: visible !important;
+    max-height: none !important;
+    height: auto !important;
+    box-shadow: none !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+
+  /* מבנה טבלה תקני לריבוי עמודים — כותרת הטבלה חוזרת אוטומטית בראש כל עמוד */
+  table {
+    width: 100% !important;
+    border-collapse: collapse !important;
     background: #ffffff !important;
     color: #000000 !important;
-    -webkit-print-color-adjust: exact;
-    print-color-adjust: exact;
+  }
+
+  thead {
+    display: table-header-group !important;
+  }
+
+  tfoot {
+    display: table-footer-group !important;
+  }
+
+  /* מניעת חיתוך שורה או כותרת תאריך באמצע מעבר עמוד */
+  tr,
+  .print-avoid-break {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
+
+  /* רשת ביטחון נגד טקסט לבן-על-לבן בהדפסה מתוך מצב לילה (Dark Mode) */
+  table th {
+    color: #111827 !important;
+    background-color: #f3f4f6 !important;
+    border-color: #d1d5db !important;
+  }
+
+  table td {
+    color: #111827 !important;
+    border-color: #e5e7eb !important;
+  }
+
+  /* שמירת הדגשה קריאה לכותרות יומיות ומניעת ניתוק מהשורות שמתחתן */
+  table .print-row-header {
+    background-color: #f8fafc !important;
+    color: #0f172a !important;
+    break-after: avoid !important;
+    page-break-after: avoid !important;
   }
 }
